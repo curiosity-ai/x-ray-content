@@ -14,11 +14,14 @@ public sealed class PlainTextExtractor : IExtractor
         "text/x-mdoc",
         "text/x-pod",
         "text/x-dokuwiki",
+        // Exchange files whose own extractor outranks this one where there is one: all are readable text.
+        Mime.DxfMimeType, Mime.IgesMimeType, Mime.StepMimeType, Mime.IfcMimeType,
     };
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         text = text.TrimEnd('\n').TrimEnd('\r');
 
         uint lineCount = (uint)CountLines(text);
@@ -38,6 +41,7 @@ public sealed class PlainTextExtractor : IExtractor
             }),
         };
         doc.MimeType = mimeType;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "text", "text source");
         return doc;
     }
 

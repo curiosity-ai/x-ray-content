@@ -22,7 +22,8 @@ public sealed class DocbookExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string docbook = XmlPullReader.Decode(content);
+        var decoded = SourceText.DecodeXml(content);
+        string docbook = decoded.Text;
 
         var (title, author, date, publisher, copyright) = ParseMetadata(docbook, config.SecurityLimits);
 
@@ -46,6 +47,7 @@ public sealed class DocbookExtractor : IExtractor
         var doc = BuildInternalDocument(docbook, injectPlaceholders: true, config.SecurityLimits);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "docbook", "DocBook source");
         return doc;
     }
 
@@ -542,17 +544,6 @@ internal sealed class XmlPullReader
     {
         if (tok.Attrs is null) return;
         foreach (var (key, value) in tok.Attrs) _budget.CheckAttr(key, value);
-    }
-
-    public static string Decode(ReadOnlySpan<byte> content)
-    {
-        if (content.Length >= 2 && content[0] == 0xFF && content[1] == 0xFE)
-            return Encoding.Unicode.GetString(content[2..]);
-        if (content.Length >= 2 && content[0] == 0xFE && content[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(content[2..]);
-        if (content.Length >= 3 && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
-            return Encoding.UTF8.GetString(content[3..]);
-        return Encoding.UTF8.GetString(content);
     }
 
     /// <summary>

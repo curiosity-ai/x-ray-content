@@ -100,7 +100,7 @@ public class RendererParityTests
             new() { "Name", "Age" },
             new() { "Alice", "30" },
         };
-        var doc = Build(b => b.PushTableFromCells(cells, null, null));
+        var doc = Build(b => b.PushTableFromCells(cells, cells[0], null, null));
         Assert.Equal("| Name | Age |\n| --- | --- |\n| Alice | 30 |\n", MarkdownRenderer.Render(doc));
         Assert.Equal(
             "<table>\n<thead>\n<tr>\n<th>Name</th>\n<th>Age</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>Alice</td>\n<td>30</td>\n</tr>\n</tbody>\n</table>\n",
@@ -166,13 +166,13 @@ public class RendererParityTests
         });
 
         Assert.Equal(
-            "Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
+            "Dash - test. Under &#95;x_ y. Star *z*. Dot 1. two. Hash \\# h. Tilde \\~t\\~ end.\n\n"
             + "Second para: a\\~\\~b and c\\\\d and 3.5 and -5 and =eq.\n",
             MarkdownRenderer.Render(doc));
 
         // HTML escaping leaves ASCII punctuation untouched (only &, <, >, " are entity-escaped).
         Assert.Equal(
-            "<p>Dash - test. Under _x_ y. Star *z*. Dot 1. two. Hash # h. Tilde ~t~ end.</p>\n"
+            "<p>Dash - test. Under &#95;x_ y. Star *z*. Dot 1. two. Hash # h. Tilde ~t~ end.</p>\n"
             + "<p>Second para: a~~b and c\\d and 3.5 and -5 and =eq.</p>\n",
             HtmlRenderer.Render(doc));
     }

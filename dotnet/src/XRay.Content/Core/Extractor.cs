@@ -88,7 +88,12 @@ public sealed class Extractor
             }
             else
             {
-                var internalDoc = extractor.Extract(bytes, mimeType, config);
+                InternalDocument internalDoc;
+                try { internalDoc = extractor.Extract(bytes, mimeType, config); }
+                catch (Exception e) when (Cancel.NotCancelling && ParseFallback.Reason(e, mimeType, config) is { } reason)
+                {
+                    internalDoc = ParseFallback.ExtractPlainText(bytes, mimeType, config, reason);
+                }
                 Cancel.ThrowIfRequested();
                 // Before derive, unlike the QR pass: working on the element stream lets an
                 // image's recognised text be inserted where the image sits, so every renderer
@@ -162,7 +167,7 @@ public sealed class Extractor
         if (input.Kind == ExtractInputKind.Bytes)
         {
             byte[] bytes = input.Bytes ?? Array.Empty<byte>();
-            string mime = input.MimeType
+            string mime = CallerType(input)
                 ?? Mime.DetectMimeTypeFromBytes(bytes, sourceCode)
                 ?? Mime.OctetStream;
             return (bytes, mime);
@@ -174,9 +179,13 @@ public sealed class Extractor
         byte[] fileBytes = File.ReadAllBytes(path);
         // A caller-supplied type is taken at its word; otherwise the extension is only a starting
         // point, and the file's own content overrules it where the two disagree.
-        string mimeType = input.MimeType
+        string mimeType = CallerType(input)
             ?? Mime.ResolveWithContent(
-                Mime.DetectMimeType(path, checkExists: false, sourceCode), fileBytes, sourceCode);
+                Mime.DetectMimeType(path, checkExists: false, sourceCode), fileBytes, sourceCode, path);
         return (fileBytes, mimeType);
     }
+
+    /// <summary>The type the caller gave, or null when it gave none or one that says nothing (<c>application/octet-stream</c>).</summary>
+    private static string? CallerType(ExtractInput input) =>
+        input.MimeType is { } mime && !Mime.IsGeneric(mime) ? Mime.Normalize(mime) : null;
 }

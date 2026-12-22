@@ -181,6 +181,14 @@ public sealed class ExtractionConfig
     public SecurityLimits? SecurityLimits { get; set; }
 
     /// <summary>
+    /// Report a data file that cannot be parsed as an error. Off by default: JSON, YAML, TOML or XML that does
+    /// not parse (a Helm template, for one), or that runs into the entity-length, table-cell or content-size
+    /// limit, is read as plain text with a <c>parse-fallback</c> warning. Limits on archives and nesting
+    /// are errors either way.
+    /// </summary>
+    public bool StrictParse { get; set; }
+
+    /// <summary>
     /// How <c>OutputFormat.Html</c> is rendered. <c>null</c> keeps the markdown-based renderer;
     /// setting it selects <see cref="XRay.Content.Rendering.StyledHtmlRenderer"/>.
     /// </summary>

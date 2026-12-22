@@ -26,7 +26,8 @@ public sealed class HtmlExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string html = XmlPullReader.Decode(content);
+        var decoded = SourceText.DecodeHtml(content);
+        string html = decoded.Text;
 
         // The document is built from the structure the markdown converter reports, not from a
         // second walk: upstream's HTML extractor maps the converter's own document structure, and
@@ -69,6 +70,7 @@ public sealed class HtmlExtractor : IExtractor
         doc.MimeType = mimeType;
         RecoverMathmlFormulas(html, doc);
         RecoverTableCaptions(html, doc);
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "html", "HTML source");
         return doc;
     }
 
@@ -264,12 +266,12 @@ public sealed class HtmlExtractor : IExtractor
                     break;
                 }
                 case StructureKind.Table:
-                    if (node.Cells is { Count: > 0 })
+                    if (node.Table is { Cells.Count: > 0 } table)
                     {
                         long cellCount = 0;
-                        foreach (var row in node.Cells) cellCount += row.Count;
+                        foreach (var row in table.Cells) cellCount += row.Count;
                         budget.AddCells(cellCount);
-                        b.PushTableFromCells(node.Cells, null, null);
+                        b.PushTableFromGrid(table.Cells, table.Grid, null, null);
                     }
                     break;
                 case StructureKind.Image:

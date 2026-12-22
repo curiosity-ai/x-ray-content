@@ -3,6 +3,7 @@
 // `maybe_transcode_utf16`, and the `mail_parser` body/attachment classification.
 // Native MIME parser (System.Net.Mail cannot parse raw MIME faithfully).
 using System.Text;
+using XRay.Content.Core;
 using System.Text.RegularExpressions;
 
 namespace XRay.Content.Internal.Email;
@@ -19,6 +20,7 @@ internal static class MimeParser
 
         string latin1 = Encoding.Latin1.GetString(data);
         MimePart root = ParsePart(latin1, unterminated: false);
+        string headerText = ReadHeadersInMessageCharset(root, data);
 
         string? subject = DecodeHeaderOpt(root.GetHeader("Subject"));
 
@@ -34,7 +36,7 @@ internal static class MimeParser
         var bccEmails = AddressList(root.GetHeader("Bcc"));
 
         // Date: raw header text preferred (preserves original format).
-        string? date = ExtractRawDateHeader(data);
+        string? date = ExtractRawDateHeader(headerText);
 
         string? messageId = root.GetHeader("Message-ID") is { } mid
             ? EmptyToNull(HeaderDecoder.StripAngleBrackets(mid))
@@ -44,7 +46,7 @@ internal static class MimeParser
         var inReplyTo = TextList(root.GetHeader("In-Reply-To"));
         var references = TextList(root.GetHeader("References"));
 
-        var rawHeaders = ExtractRawHeaders(data);
+        var rawHeaders = ExtractRawHeaders(headerText);
 
         // Classify parts.
         var textParts = new List<MimePart>();
@@ -196,16 +198,13 @@ internal static class MimeParser
             if (value.Length > 0) part.ContentType = value;
             if (ps.TryGetValue("boundary", out var b)) part.Boundary = b;
             if (ps.TryGetValue("charset", out var cs)) part.Charset = cs;
-            if (ps.TryGetValue("name", out var nm)) part.ContentTypeName = HeaderDecoder.DecodeEncodedWords(nm);
         }
 
         part.TransferEncoding = part.GetHeader("Content-Transfer-Encoding")?.Trim();
 
         if (part.GetHeader("Content-Disposition") is { } cdRaw)
         {
-            var (disp, ps) = HeaderDecoder.ParseParameterized(cdRaw);
-            part.Disposition = disp;
-            if (ps.TryGetValue("filename", out var fn)) part.DispositionFilename = HeaderDecoder.DecodeEncodedWords(fn);
+            part.Disposition = HeaderDecoder.ParseParameterized(cdRaw).Value;
         }
 
         if (part.IsMultipart)
@@ -220,6 +219,93 @@ internal static class MimeParser
         }
 
         return part;
+    }
+
+    /// <summary>
+    /// Read the headers of the message and the attachment names of its parts from the bytes they were
+    /// written as, and answer the message's header section. RFC 2047 asks for encoded-words, but legacy
+    /// clients write raw bytes in the charset of the body: a line that is UTF-8 is read as it, any other
+    /// in the charset the message declares. Port of <c>headers_in_message_charset</c>.
+    /// </summary>
+    private static string ReadHeadersInMessageCharset(MimePart root, byte[] data)
+    {
+        var parts = new List<MimePart>();
+        void Flatten(MimePart part)
+        {
+            parts.Add(part);
+            foreach (var child in part.Children) Flatten(child);
+        }
+        Flatten(root);
+
+        int end = HeaderSectionEnd(data);
+        string section = Encoding.Latin1.GetString(data, 0, end);
+        var legacy = new List<byte[]>();
+        void Note(string latin1)
+        {
+            byte[] bytes = Encoding.Latin1.GetBytes(latin1);
+            if (!System.Text.Unicode.Utf8.IsValid(bytes)) legacy.Add(bytes);
+        }
+        foreach (string line in section.Split('\n')) Note(line);
+        foreach (var part in parts.Skip(1))
+            foreach (var (_, value) in part.Headers) Note(value);
+        var charset = legacy.Count == 0 ? null : HeaderCharset(root, parts, legacy);
+
+        string Read(string latin1)
+        {
+            byte[] bytes = Encoding.Latin1.GetBytes(latin1);
+            return System.Text.Unicode.Utf8.IsValid(bytes)
+                ? Encoding.UTF8.GetString(bytes)
+                : SourceText.DecodeWith(charset!, bytes).Text;
+        }
+
+        string text = string.Join('\n', section.Split('\n').Select(Read));
+        root.Headers.Clear();
+        ParseHeaders(text, root);
+        foreach (var part in parts)
+        {
+            if (part != root)
+                for (int i = 0; i < part.Headers.Count; i++)
+                    part.Headers[i] = (part.Headers[i].Name, Read(part.Headers[i].Value));
+            if (part.GetHeader("Content-Type") is { } type
+                && HeaderDecoder.ParseParameterized(type).Params.TryGetValue("name", out var name))
+                part.ContentTypeName = HeaderDecoder.DecodeEncodedWords(name);
+            if (part.GetHeader("Content-Disposition") is { } disposition
+                && HeaderDecoder.ParseParameterized(disposition).Params.TryGetValue("filename", out var filename))
+                part.DispositionFilename = HeaderDecoder.DecodeEncodedWords(filename);
+        }
+        return text;
+    }
+
+    /// <summary>
+    /// The charset for raw 8-bit header lines: of those the parts declare, body parts first, the first
+    /// that decodes every line without loss, windows-1252 (which decodes any byte) last. A message that
+    /// declares none is read in the encoding its bytes look like.
+    /// </summary>
+    private static Encoding HeaderCharset(MimePart root, List<MimePart> parts, List<byte[]> legacy)
+    {
+        var text = new List<MimePart>();
+        var html = new List<MimePart>();
+        Collect(root, null, text, html, new List<MimePart>());
+        var declared = text.Concat(html).Concat(parts)
+            .Select(part => part.Charset is { } label ? SourceText.EncodingForLabel(label) : null)
+            .OfType<Encoding>().Distinct().ToList();
+        if (declared.Count == 0) return SourceText.DetectEncoding(legacy.SelectMany(line => line).ToArray());
+        return declared.OrderBy(encoding => encoding.CodePage == 1252 ? 1 : 0)
+            .FirstOrDefault(encoding => legacy.All(line => !SourceText.DecodeWith(encoding, line).Lossy)) ?? declared[0];
+    }
+
+    /// <summary>The length of the header lines up to the first empty one (CRLF or LF).</summary>
+    private static int HeaderSectionEnd(byte[] data)
+    {
+        int start = 0;
+        while (start < data.Length)
+        {
+            int newline = Array.IndexOf(data, (byte)'\n', start);
+            if (newline < 0) return data.Length;
+            if (newline == start || (newline == start + 1 && data[start] == '\r')) return start;
+            start = newline + 1;
+        }
+        return data.Length;
     }
 
     private static void ParseHeaders(string headerStr, MimePart part)
@@ -352,13 +438,9 @@ internal static class MimeParser
         ("list-unsubscribe:", "list_unsubscribe"),
     };
 
-    internal static Dictionary<string, string> ExtractRawHeaders(byte[] data)
+    private static Dictionary<string, string> ExtractRawHeaders(string section)
     {
         var headers = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (!TryUtf8(data, out string text)) return headers;
-
-        int headerEnd = FindHeaderEnd(text, 16384);
-        string section = text.Substring(0, headerEnd);
 
         string? curKey = null;
         var curVal = new StringBuilder();
@@ -401,13 +483,8 @@ internal static class MimeParser
         return headers;
     }
 
-    internal static string? ExtractRawDateHeader(byte[] data)
+    private static string? ExtractRawDateHeader(string headers)
     {
-        if (!TryUtf8(data, out string text)) return null;
-
-        int headerEnd = FindHeaderEnd(text, 8192);
-        string headers = text.Substring(0, headerEnd);
-
         string? dateValue = null;
         foreach (string line in Lines(headers))
         {
@@ -429,15 +506,6 @@ internal static class MimeParser
         return EmptyToNull(dateValue);
     }
 
-    private static int FindHeaderEnd(string text, int cap)
-    {
-        int idx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-        if (idx >= 0) return idx;
-        idx = text.IndexOf("\n\n", StringComparison.Ordinal);
-        if (idx >= 0) return idx;
-        return Math.Min(text.Length, cap);
-    }
-
     // Mirrors Rust `str::lines()`: split on '\n', strip a trailing '\r'.
     private static IEnumerable<string> Lines(string s)
     {
@@ -447,20 +515,6 @@ internal static class MimeParser
 
     private static string? StripPrefix(string s, string prefix) =>
         s.StartsWith(prefix, StringComparison.Ordinal) ? s.Substring(prefix.Length) : null;
-
-    private static bool TryUtf8(byte[] data, out string text)
-    {
-        try
-        {
-            text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(data);
-            return true;
-        }
-        catch (DecoderFallbackException)
-        {
-            text = "";
-            return false;
-        }
-    }
 
     // -----------------------------------------------------------------------
     // build_metadata / parse_content_type / clean_html_content ports

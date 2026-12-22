@@ -10,60 +10,83 @@ public static class PlainRenderer
     {
         var sb = new StringBuilder(doc.Elements.Count * 80);
         ushort? lastHeadingDepth = null;
+        var footnotes = new FootnoteCollector(doc);
+        // Whether the last element written is a text block a footnote marker can stand in.
+        bool afterTextBlock = false;
+        // A record group sets records apart in Markdown; here it adds no indentation.
+        var openGroups = new Stack<bool>();
+        int openRecords = 0;
 
-        int elementIndex = 0;
-        foreach (var elem in doc.Elements)
+        for (int elementIndex = 0; elementIndex < doc.Elements.Count; elementIndex++)
         {
-            Cancel.Every(elementIndex++, 0x3FF);
-            if (elem.Layer != ContentLayer.Body) continue;
+            Cancel.Every(elementIndex, 0x3FF);
+            var elem = doc.Elements[elementIndex];
+            if (elem.Kind.Tag == ElementKindTag.GroupStart)
+            {
+                openGroups.Push(elem.IsRecordGroup);
+                if (elem.IsRecordGroup) openRecords++;
+            }
+            else if (elem.Kind.Tag == ElementKindTag.GroupEnd && openGroups.TryPop(out bool isRecord) && isRecord)
+            {
+                openRecords--;
+            }
+            if (!RenderCommon.IsBodyElement(elem)) continue;
             if (elem.Kind.IsContainerStart || elem.Kind.IsContainerEnd) continue;
+
+            if (elem.Kind.Tag == ElementKindTag.FootnoteRef)
+            {
+                if (footnotes.RefNumber((uint)elementIndex) is not uint number) continue;
+                AppendFootnoteMarker(sb, number, afterTextBlock);
+                afterTextBlock = true;
+                continue;
+            }
+
+            int depth = Math.Max(0, elem.Depth - openRecords);
+            // A block that held images reads with their alternative text in it.
+            string text = elem.Attribute(InternalElement.MarkdownPlainTextAttribute) ?? elem.Text;
+            afterTextBlock = text.Length > 0 && elem.Kind.Tag is (ElementKindTag.Title or ElementKindTag.Heading
+                or ElementKindTag.Paragraph or ElementKindTag.ListItem or ElementKindTag.DefinitionDescription);
+            if (elem.Attribute(InternalElement.MarkdownImageReferenceAttribute) is not null)
+            {
+                // The image stood inside a block that already names it.
+                if (elem.Kind.Tag == ElementKindTag.Image && RenderCommon.ImageOcrText(doc, elem) is { } recognised)
+                    sb.Append(recognised).Append("\n\n");
+                continue;
+            }
 
             switch (elem.Kind.Tag)
             {
                 case ElementKindTag.Title:
                 case ElementKindTag.Heading:
                 case ElementKindTag.Paragraph:
-                    if (elem.Text.Length > 0)
+                    if (text.Length > 0)
                     {
                         bool isHeading = elem.Kind.Tag == ElementKindTag.Heading;
                         if (isHeading)
                         {
-                            if (lastHeadingDepth is ushort last)
-                            {
-                                if ((last == 0 || last == 1) && last == elem.Depth
-                                    && sb.Length > 0 && !EndsWith(sb, "\n\n"))
-                                {
-                                    sb.Append('\n');
-                                }
-                            }
-                            lastHeadingDepth = elem.Depth;
+                            if (lastHeadingDepth is ushort last && last <= 1 && last == depth
+                                && sb.Length > 0 && !EndsWith(sb, "\n\n"))
+                                sb.Append('\n');
+                            lastHeadingDepth = (ushort)depth;
                         }
 
-                        if (elem.Kind.Tag == ElementKindTag.Paragraph || (isHeading && elem.Depth > 0))
-                            sb.Append(new string(' ', 2 * elem.Depth));
+                        if (elem.Kind.Tag == ElementKindTag.Paragraph || (isHeading && depth > 0))
+                            sb.Append(' ', 2 * depth);
 
-                        if (isHeading && elem.Attributes is not null)
+                        if (!isHeading)
                         {
-                            sb.Append(elem.Text);
-                            var filtered = elem.Attributes
-                                .Where(kv => !kv.Key.StartsWith("xmlns") && kv.Value.Length > 0)
-                                .OrderBy(kv => kv.Key, StringComparer.Ordinal)
-                                .Select(kv => $"{kv.Key}: {kv.Value}")
-                                .ToList();
-                            if (filtered.Count > 0)
-                            {
-                                sb.Append(" (");
-                                sb.Append(string.Join(", ", filtered));
-                                sb.Append(')');
-                            }
+                            sb.Append(text).Append("\n\n");
+                            break;
                         }
-                        else
-                        {
-                            sb.Append(elem.Text);
-                        }
-
-                        if (isHeading) sb.Append('\n');
-                        else sb.Append("\n\n");
+                        sb.Append(elem.TextWithSourceLabel);
+                        var attributes = elem.PublicAttributes()?
+                            .Where(kv => kv.Value.Length > 0 && !RenderCommon.IsStructuralHeadingAttribute(kv.Key))
+                            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                            .Select(kv => $"{kv.Key}: {kv.Value}")
+                            .ToList();
+                        if (attributes is { Count: > 0 })
+                            sb.Append(" (").AppendJoin(", ", attributes).Append(')');
+                        sb.Append('\n');
                     }
                     break;
 
@@ -76,7 +99,7 @@ public static class PlainRenderer
                         sb.Append(plainLabel);
                         sb.Append(' ');
                     }
-                    sb.Append(elem.Text);
+                    sb.Append(text);
                     sb.Append('\n');
                     break;
 
@@ -125,9 +148,9 @@ public static class PlainRenderer
                                 sb.Append(desc);
                                 sb.Append("]\n\n");
                             }
-                            if (img.OcrResult is { Content.Length: > 0 } ocr)
+                            if (RenderCommon.ImageOcrText(doc, elem) is { } ocr)
                             {
-                                sb.Append(ocr.Content);
+                                sb.Append(ocr);
                                 sb.Append("\n\n");
                             }
                         }
@@ -231,38 +254,8 @@ public static class PlainRenderer
             }
         }
 
-        bool hasFootnotes = doc.Elements.Any(e =>
-            e.Kind.Tag == ElementKindTag.FootnoteDefinition && e.Layer == ContentLayer.Footnote);
-        if (hasFootnotes)
-        {
-            sb.Append('\n');
-            foreach (var elem in doc.Elements)
-            {
-                if (elem.Kind.Tag == ElementKindTag.FootnoteDefinition && elem.Layer == ContentLayer.Footnote)
-                {
-                    sb.Append(elem.Text);
-                    sb.Append("\n\n");
-                }
-            }
-        }
-
-        // A comment body is furniture rather than body flow, exactly as a footnote definition
-        // is, so it is surfaced the same way rather than silently dropped now that it no longer
-        // shares the footnote kind.
-        bool hasComments = doc.Elements.Any(e =>
-            e.Kind.Tag == ElementKindTag.CommentDefinition && e.Layer == ContentLayer.Footnote);
-        if (hasComments)
-        {
-            sb.Append('\n');
-            foreach (var elem in doc.Elements)
-            {
-                if (elem.Kind.Tag == ElementKindTag.CommentDefinition && elem.Layer == ContentLayer.Footnote)
-                {
-                    sb.Append(elem.Text);
-                    sb.Append("\n\n");
-                }
-            }
-        }
+        AppendDefinitions(doc, ElementKindTag.FootnoteDefinition, footnotes, sb);
+        AppendDefinitions(doc, ElementKindTag.CommentDefinition, null, sb);
 
         // Document-level PDF annotations (only present when the extractor was asked for them).
         if (doc.Annotations is { Count: > 0 } annotations)
@@ -278,6 +271,41 @@ public static class PlainRenderer
         // Trim trailing whitespace, no trailing newline.
         string result = sb.ToString();
         return result.Substring(0, RenderCommon.TrimEndLen(result));
+    }
+
+    /// <summary>
+    /// Write a footnote marker at the end of the text block just written, before its line breaks, or as a
+    /// paragraph of its own after a block that cannot hold one (a table, a code block).
+    /// </summary>
+    private static void AppendFootnoteMarker(StringBuilder sb, uint number, bool afterTextBlock)
+    {
+        if (!afterTextBlock)
+        {
+            sb.Append("[^").Append(number).Append("]\n\n");
+            return;
+        }
+        int breaks = 0;
+        while (breaks < sb.Length && sb[sb.Length - 1 - breaks] == '\n') breaks++;
+        sb.Length -= breaks;
+        sb.Append("[^").Append(number).Append(']').Append('\n', breaks);
+    }
+
+    /// <summary>
+    /// Write the notes or comments after the body, a referenced note with the number its marker has.
+    /// </summary>
+    private static void AppendDefinitions(
+        InternalDocument doc, ElementKindTag kind, FootnoteCollector? footnotes, StringBuilder sb)
+    {
+        bool any = false;
+        foreach (var elem in doc.Elements)
+        {
+            if (elem.Kind.Tag != kind || elem.Layer != ContentLayer.Footnote) continue;
+            if (!any) sb.Append('\n');
+            any = true;
+            if (elem.Anchor is { } anchor && footnotes?.AnchorNumber(anchor) is uint number)
+                sb.Append("[^").Append(number).Append("]: ");
+            sb.Append(elem.Text).Append("\n\n");
+        }
     }
 
     private static bool EndsWith(StringBuilder sb, string suffix)

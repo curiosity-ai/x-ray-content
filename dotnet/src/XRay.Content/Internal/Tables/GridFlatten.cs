@@ -1,5 +1,7 @@
 // Ported from crates/xberg/src/extraction/grid_flatten.rs.
 
+using XRay.Content.Types;
+
 namespace XRay.Content.Internal.Tables;
 
 /// <summary>
@@ -109,5 +111,41 @@ internal static class GridFlatten
             if (r < grid.Count && c < numCols) grid[r][c] = text;
 
         return grid;
+    }
+
+    /// <summary>
+    /// <see cref="FlattenSpannedRows"/> that also returns the source grid: each cell's position, its
+    /// span clamped to the rows the table has, and whether the source marks it as a header. Port of
+    /// <c>flatten_positioned_cells_with_roles</c>.
+    /// </summary>
+    public static (List<List<string>> Cells, TableGrid Grid) FlattenWithRoles<TCell>(
+        IReadOnlyList<IReadOnlyList<TCell>> rows,
+        Func<TCell, int> colSpan,
+        Func<TCell, int> rowSpan,
+        Func<TCell, string> content,
+        Func<TCell, bool> isHeader)
+    {
+        var grid = new TableGrid { Rows = (uint)rows.Count };
+        int numCols = ResolveSpanGrid(rows, colSpan, rowSpan, (rowIdx, col, cell) => grid.Cells.Add(new GridCell
+        {
+            Content = content(cell),
+            Row = (uint)rowIdx,
+            Col = (uint)col,
+            RowSpan = (uint)Math.Min(Math.Clamp(rowSpan(cell), 1, MaxRowSpan), rows.Count - rowIdx),
+            ColSpan = (uint)Math.Clamp(colSpan(cell), 1, MaxColSpan),
+            IsHeader = isHeader(cell),
+        }));
+        grid.Cols = (uint)numCols;
+
+        var cells = new List<List<string>>(rows.Count);
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var line = new List<string>(numCols);
+            for (int c = 0; c < numCols; c++) line.Add("");
+            cells.Add(line);
+        }
+        foreach (var cell in grid.Cells) cells[(int)cell.Row][(int)cell.Col] = cell.Content;
+
+        return (cells, grid);
     }
 }

@@ -132,6 +132,65 @@ public sealed class InternalElement
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? Attributes { get; set; }
 
+    /// <summary>Prefix of the attributes that carry instructions to the renderers and never reach a caller.</summary>
+    internal const string InternalAttributePrefix = "xberg:internal:";
+
+    /// <summary>The text plain output writes for a block that held images: its text with their alternative text.</summary>
+    internal const string MarkdownPlainTextAttribute = InternalAttributePrefix + "markdown-plain-text";
+
+    /// <summary>Marks an image that stood inside a block, which plain output writes as part of that block.</summary>
+    internal const string MarkdownImageReferenceAttribute = InternalAttributePrefix + "markdown-image-reference";
+
+    /// <summary>Marks a paragraph, list item or table whose line feeds are line breaks the source asked for.</summary>
+    internal const string HardLineBreaksAttribute = InternalAttributePrefix + "hard-line-breaks";
+
+    /// <summary>Marks a paragraph or image text whose lines each become a paragraph (rows of a table read as text).</summary>
+    internal const string MarkdownRowLinesAttribute = InternalAttributePrefix + "markdown-row-lines";
+
+    /// <summary>Marks a paragraph whose lines stay on lines of their own in Markdown.</summary>
+    internal const string MarkdownLineBreaksAttribute = InternalAttributePrefix + "markdown-line-breaks";
+
+    /// <summary>Marks an admonition whose text is a body, not the label <c>PushAdmonition</c> stores.</summary>
+    internal const string AdmonitionBodyAttribute = InternalAttributePrefix + "admonition-body";
+
+    /// <summary>The one-based heading level the source declares, on a heading whose level was capped at 6.</summary>
+    internal const string SourceHeadingLevelAttribute = "source_heading_level";
+
+    /// <summary>The paragraph style name of the source document.</summary>
+    internal const string StyleNameAttribute = "style_name";
+
+    /// <summary>Marks a header or footer element that is written where it stands, "true" being the only value.</summary>
+    internal const string RetainedFurnitureAttribute = InternalAttributePrefix + "render-retained-furniture";
+
+    /// <summary>Marks an image whose recognised text the text of its page already holds.</summary>
+    internal const string SuppressImageOcrAttribute = InternalAttributePrefix + "suppress-image-ocr-render";
+
+    /// <summary>
+    /// The label of a group that holds one record of a data file. It only sets records apart in Markdown;
+    /// it adds no nesting to its contents.
+    /// </summary>
+    internal const string RecordGroupLabel = "xberg:record";
+
+    /// <summary>Whether this is a group start that holds one record.</summary>
+    internal bool IsRecordGroup => Attribute("label") == RecordGroupLabel;
+
+    /// <summary>The attributes a caller may see (<c>public_attributes</c>, `types/internal.rs`).</summary>
+    internal Dictionary<string, string>? PublicAttributes()
+    {
+        if (Attributes is null) return null;
+        var result = new Dictionary<string, string>(Attributes.Count);
+        foreach (var (key, value) in Attributes)
+            if (!key.StartsWith(InternalAttributePrefix, StringComparison.Ordinal)) result[key] = value;
+        return result.Count == 0 && Attributes.Count > 0 ? null : result;
+    }
+
+    /// <summary>The value of an attribute, or null.</summary>
+    internal string? Attribute(string key) =>
+        Attributes is not null && Attributes.TryGetValue(key, out var value) ? value : null;
+
+    /// <summary>The text with the literal source label before it, when there is one.</summary>
+    internal string TextWithSourceLabel => ListItemSourceLabel is { Length: > 0 } label ? $"{label} {Text}" : Text;
+
     /// <summary>
     /// Attribute key holding a list item's literal source marker text (e.g. <c>"B."</c>,
     /// <c>"(a)"</c>, <c>"iv."</c>).

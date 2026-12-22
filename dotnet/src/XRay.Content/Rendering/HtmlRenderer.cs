@@ -15,7 +15,7 @@ public static class HtmlRenderer
 {
     public static string Render(InternalDocument doc)
     {
-        var root = ComrakBridge.Build(doc);
+        var root = ComrakBridge.Build(doc, ComrakBridge.Target.Html);
         string html = HtmlFormatter.Format(root);
         if (doc.Annotations is { Count: > 0 } annotations)
             html += RenderCommon.RenderAnnotationsHtml(annotations);

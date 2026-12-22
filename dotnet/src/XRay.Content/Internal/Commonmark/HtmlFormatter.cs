@@ -3,7 +3,7 @@ using System.Text;
 namespace XRay.Content.Internal.Commonmark;
 
 /// <summary>
-/// Port of comrak's <c>format_html</c> (<c>comrak-0.53.0/src/html.rs</c> + <c>html/context.rs</c>)
+/// Port of comrak's <c>format_html</c> (<c>comrak-1.4.0/src/html.rs</c> + <c>html/context.rs</c>)
 /// specialised to xberg's HTML renderer options: <c>unsafe = true</c>, <c>github_pre_lang = true</c>,
 /// <c>full_info_string = true</c>, everything else default. Output matches Rust byte-for-byte.
 /// </summary>
@@ -15,6 +15,7 @@ internal sealed class HtmlFormatter
     private bool _lastWasLf = true;
     private uint _footnoteIx;
     private uint _writtenFootnoteIx;
+    private int _column;
 
     private HtmlFormatter() { }
 
@@ -22,6 +23,14 @@ internal sealed class HtmlFormatter
     {
         var f = new HtmlFormatter();
         f.Run(root);
+        return f._output.ToString();
+    }
+
+    /// <summary>The HTML of <paramref name="parent"/>'s inline children, without the parent.</summary>
+    internal static string FormatChildren(MdNode parent)
+    {
+        var f = new HtmlFormatter();
+        foreach (var child in parent.Children()) f.Walk(child);
         return f._output.ToString();
     }
 
@@ -119,6 +128,12 @@ internal sealed class HtmlFormatter
 
     private void Run(MdNode root)
     {
+        Walk(root);
+        Finish();
+    }
+
+    private void Walk(MdNode root)
+    {
         var stack = new Stack<(MdNode node, ChildRendering cr, bool post)>();
         stack.Push((root, ChildRendering.Html, false));
 
@@ -136,6 +151,7 @@ internal sealed class HtmlFormatter
                     {
                         case NodeType.Text: Escape(node.Literal); break;
                         case NodeType.Code: Escape(node.Code.Literal); break;
+                        case NodeType.HtmlInline: Escape(node.Literal); break;
                         case NodeType.LineBreak:
                         case NodeType.SoftBreak: WriteStr(" "); break;
                         case NodeType.Math: Escape(node.Math.Literal); break;
@@ -157,8 +173,6 @@ internal sealed class HtmlFormatter
                 FormatNode(node, false);
             }
         }
-
-        Finish();
     }
 
     private ChildRendering FormatNode(MdNode node, bool entering)
@@ -191,7 +205,11 @@ internal sealed class HtmlFormatter
             case NodeType.TaskItem: return RenderTaskItem(node, entering);
             case NodeType.Alert: return RenderAlert(node, entering);
             case NodeType.Math: return RenderMath(node, entering);
-            case NodeType.Raw: if (entering) WriteStr(node.Literal); return ChildRendering.Html;
+            case NodeType.Raw:
+            case NodeType.HtmlInline: if (entering) WriteStr(node.Literal); return ChildRendering.Html;
+            case NodeType.HtmlBlock:
+                if (entering) { Cr(); WriteStr(node.Literal); Cr(); }
+                return ChildRendering.Html;
             case NodeType.Subscript: return RenderTag(entering, "<sub>", "</sub>");
             case NodeType.Superscript: return RenderTag(entering, "<sup>", "</sup>");
             case NodeType.Underline: return RenderTag(entering, "<u>", "</u>");
@@ -243,21 +261,15 @@ internal sealed class HtmlFormatter
             ? Encoding.UTF8.GetString(infoBytes, firstTag, infoBytes.Length - firstTag).Trim()
             : "";
 
-        if (lang == "math")
-        {
-            RenderMathCodeBlock(ncb.Literal);
-            return ChildRendering.Html;
-        }
-
         Cr();
 
-        // github_pre_lang = true
+        // github_pre_lang = true; the attributes are written in name order.
         string preAttrs = "";
         if (info.Length > 0)
         {
-            preAttrs = " lang=\"" + EscapeAttr(lang) + "\"";
-            if (meta.Length > 0) // full_info_string = true
-                preAttrs += " data-meta=\"" + EscapeAttr(meta.Trim()) + "\"";
+            if (lang == "math") preAttrs += " data-math-style=\"display\"";
+            if (meta.Length > 0) preAttrs += " data-meta=\"" + EscapeAttr(meta) + "\""; // full_info_string = true
+            preAttrs += " lang=\"" + EscapeAttr(lang) + "\"";
         }
 
         WriteStr("<pre" + preAttrs + ">");
@@ -266,16 +278,6 @@ internal sealed class HtmlFormatter
         WriteStr("</code></pre>");
         Lf();
         return ChildRendering.Html;
-    }
-
-    private void RenderMathCodeBlock(string literal)
-    {
-        Cr();
-        WriteStr("<pre lang=\"math\" data-math-style=\"display\">");
-        WriteStr("<code>");
-        Escape(literal);
-        WriteStr("</code></pre>");
-        Lf();
     }
 
     private ChildRendering RenderHeading(MdNode node, bool entering)
@@ -388,11 +390,7 @@ internal sealed class HtmlFormatter
 
     private ChildRendering RenderParagraph(MdNode node, bool entering)
     {
-        bool tight =
-            (node.Parent?.Parent is { } gp && ((gp.Type == NodeType.List && gp.List.Tight)))
-            || (node.Parent is { Type: NodeType.List } /* description fallbacks omitted */ && false);
-
-        if (!tight)
+        if (!IsTightParagraph(node))
         {
             if (entering)
             {
@@ -408,8 +406,15 @@ internal sealed class HtmlFormatter
                 WriteStr("</p>"); Lf();
             }
         }
+        else if (entering && node.Prev is { Type: NodeType.Paragraph })
+        {
+            WriteStr("\n"); // nothing else would keep two tight paragraphs apart
+        }
         return ChildRendering.Html;
     }
+
+    private static bool IsTightParagraph(MdNode node) =>
+        node.Parent?.Parent is { Type: NodeType.List, List.Tight: true };
 
     private ChildRendering RenderSoftBreak(bool entering)
     {
@@ -475,15 +480,19 @@ internal sealed class HtmlFormatter
 
     private ChildRendering RenderTable(MdNode node, bool entering)
     {
+        // comrak opens tbody only after a header row but closes it by row count; a table without a
+        // header gets one balanced body, as xberg's own formatter writes it (rendering/html.rs).
+        bool headerless = node.FirstChild is { Type: NodeType.TableRow, TableRowHeader: false };
         if (entering)
         {
             Cr(); WriteStr("<table>"); Lf();
+            if (headerless) { WriteStr("<tbody>"); Lf(); }
         }
         else
         {
             var last = node.LastChild;
             var first = node.FirstChild;
-            if (last is not null && first is not null && !ReferenceEquals(last, first))
+            if (headerless || (last is not null && first is not null && !ReferenceEquals(last, first)))
             {
                 Cr(); WriteStr("</tbody>"); Lf();
             }
@@ -503,11 +512,7 @@ internal sealed class HtmlFormatter
             Cr();
             WriteStr(inHeader ? "<th" : "<td");
 
-            int i = 0;
-            var start = rowNode.FirstChild!;
-            while (!ReferenceEquals(start, node)) { i++; start = start.Next!; }
-
-            switch (alignments[i])
+            switch (_column < alignments.Count ? alignments[_column] : TableAlignment.None)
             {
                 case TableAlignment.Left: WriteStr(" align=\"left\""); break;
                 case TableAlignment.Right: WriteStr(" align=\"right\""); break;
@@ -518,6 +523,7 @@ internal sealed class HtmlFormatter
         else
         {
             WriteStr(inHeader ? "</th>" : "</td>");
+            _column++;
         }
         return ChildRendering.Html;
     }
@@ -537,6 +543,7 @@ internal sealed class HtmlFormatter
                 WriteStr("<tbody>"); Lf();
             }
             WriteStr("<tr>");
+            _column = 0;
         }
         else
         {

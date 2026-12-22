@@ -74,6 +74,24 @@ public sealed class AnnotationKind
     public static AnnotationKind Bold => new() { Which = Tag.Bold };
     public static AnnotationKind Italic => new() { Which = Tag.Italic };
 
+    /// <summary>
+    /// An equation. The annotated range holds the TeX with its delimiters, <c>$…$</c> or
+    /// <c>$$…$$</c>. A custom kind named <c>xberg.math</c>, as upstream's <c>AnnotationKind::math</c>.
+    /// </summary>
+    public static AnnotationKind Math(bool display) =>
+        new() { Which = Tag.Custom, Name = MathName, Value = display ? "display" : "inline" };
+
+    /// <summary>True for a display equation, false for an inline one, null for any other kind.</summary>
+    [JsonIgnore]
+    public bool? MathDisplay => Which != Tag.Custom || Name != MathName ? null : Value switch
+    {
+        "display" => true,
+        "inline" => false,
+        _ => null,
+    };
+
+    private const string MathName = "xberg.math";
+
     public static string TagString(Tag t) => t switch
     {
         Tag.Bold => "bold",
@@ -242,6 +260,14 @@ public sealed class GridCell
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BoundingBox? Bbox { get; set; }
+
+    /// <summary>Outline level 1 to 6 when the cell is styled as a heading.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public byte? HeadingLevel { get; set; }
+
+    /// <summary>Readable paragraph style name of the cell, when the source gives one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StyleName { get; set; }
 }
 
 /// <summary>

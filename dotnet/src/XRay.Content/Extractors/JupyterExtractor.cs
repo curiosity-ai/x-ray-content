@@ -24,7 +24,7 @@ public sealed class JupyterExtractor : IExtractor
         // `max_content_size` before parsing, so a document too large to render is refused
         // rather than rendered and then found to be too large.
         SecurityBudget.FromConfig(config).AccountText(content.Length);
-        var node = JsonNode.Parse(content.ToArray()) ?? throw new JsonException("invalid notebook");
+        var node = JsonNode.Parse(SourceText.Decode(content).Text) ?? throw new JsonException("invalid notebook");
         var notebook = node.AsObject();
 
         var additional = new Dictionary<string, JsonNode?>();
@@ -130,7 +130,7 @@ public sealed class JupyterExtractor : IExtractor
                     // markdown, so it gets the same treatment a .md file would — smart
                     // punctuation, emphasis, lists and all.
                     var cellEvents = Internal.Commonmark.MarkdownParser.Parse(trimmed);
-                    builder.AppendDocument(MarkdownExtractor.BuildInternalDocument(cellEvents, null, "jupyter"));
+                    builder.AppendDocument(MarkdownExtractor.BuildInternalDocument(cellEvents, null));
                     break;
                 }
                 case "code":

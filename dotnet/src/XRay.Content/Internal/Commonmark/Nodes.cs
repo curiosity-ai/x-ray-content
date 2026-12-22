@@ -3,7 +3,7 @@ namespace XRay.Content.Internal.Commonmark;
 /// <summary>
 /// The subset of comrak's <c>NodeValue</c> variants produced by our AST builder
 /// (<see cref="ComrakBridge"/>) plus a handful required by the formatters. Ported
-/// from <c>comrak-0.53.0/src/nodes.rs</c>.
+/// from <c>comrak-1.4.0/src/nodes.rs</c>.
 /// </summary>
 public enum NodeType
 {
@@ -37,6 +37,8 @@ public enum NodeType
     FootnoteReference,
     Math,
     Alert,
+    HtmlBlock,
+    HtmlInline,
 }
 
 public enum ListType { Bullet, Ordered }
@@ -157,7 +159,7 @@ public sealed class MdNode
     public NodeType Type;
 
     // Payloads (only the field matching Type is meaningful).
-    public string Literal = "";           // Text, Raw
+    public string Literal = "";           // Text, Raw, HtmlBlock, HtmlInline
     public NodeList List;                 // List, Item, TaskItem
     public NodeHeading Heading;
     public NodeCodeBlock CodeBlock;
@@ -170,6 +172,9 @@ public sealed class MdNode
     public NodeFootnoteReference FootnoteReference;
     public NodeAlert Alert;
     public char? TaskSymbol;              // TaskItem
+
+    /// <summary>A raw node whose literal the bridge already marked as a <see cref="LiteralSpan"/>.</summary>
+    internal bool IsLiteralSpan;
 
     public MdNode? Parent;
     public MdNode? FirstChild;
@@ -196,7 +201,65 @@ public sealed class MdNode
         }
     }
 
-    private void Detach()
+    /// <summary>Puts <paramref name="sibling"/> directly before this node.</summary>
+    internal void InsertBefore(MdNode sibling)
+    {
+        sibling.Detach();
+        sibling.Parent = Parent;
+        sibling.Prev = Prev;
+        sibling.Next = this;
+        if (Prev is not null) Prev.Next = sibling;
+        else if (Parent is not null) Parent.FirstChild = sibling;
+        Prev = sibling;
+    }
+
+    /// <summary>Puts <paramref name="sibling"/> directly after this node.</summary>
+    internal void InsertAfter(MdNode sibling)
+    {
+        sibling.Detach();
+        sibling.Parent = Parent;
+        sibling.Prev = this;
+        sibling.Next = Next;
+        if (Next is not null) Next.Prev = sibling;
+        else if (Parent is not null) Parent.LastChild = sibling;
+        Next = sibling;
+    }
+
+    /// <summary>This node and everything below it, in document order.</summary>
+    internal IEnumerable<MdNode> Descendants()
+    {
+        for (var node = this; node is not null;)
+        {
+            yield return node;
+            if (node.FirstChild is { } child)
+            {
+                node = child;
+                continue;
+            }
+            while (node is not null && !ReferenceEquals(node, this) && node.Next is null) node = node.Parent;
+            node = node is null || ReferenceEquals(node, this) ? null : node.Next;
+        }
+    }
+
+    /// <summary>Everything below this node and then the node itself, children before their parent.</summary>
+    internal IEnumerable<MdNode> DescendantsPostOrder()
+    {
+        var node = this;
+        while (node.FirstChild is { } first) node = first;
+        while (true)
+        {
+            yield return node;
+            if (ReferenceEquals(node, this)) yield break;
+            if (node.Next is { } next)
+            {
+                node = next;
+                while (node.FirstChild is { } first) node = first;
+            }
+            else node = node.Parent!;
+        }
+    }
+
+    internal void Detach()
     {
         if (Prev is not null) Prev.Next = Next;
         else if (Parent is not null) Parent.FirstChild = Next;
@@ -224,9 +287,13 @@ public sealed class MdNode
             or NodeType.List or NodeType.Item or NodeType.CodeBlock or NodeType.Paragraph
             or NodeType.Heading or NodeType.ThematicBreak or NodeType.Table
             or NodeType.TableRow or NodeType.TableCell or NodeType.TaskItem
-            or NodeType.Alert => true,
+            or NodeType.Alert or NodeType.HtmlBlock => true,
         _ => false,
     };
+
+    /// <summary>Whether the node is written as a pair of delimiters around its content.</summary>
+    internal bool IsEmphasisDelimiter => Type is NodeType.Emph or NodeType.Strong or NodeType.Strikethrough
+        or NodeType.Highlight or NodeType.Superscript or NodeType.Subscript or NodeType.Underline;
 
     /// <summary>Ported from comrak <c>containing_block</c>.</summary>
     public MdNode? ContainingBlock()

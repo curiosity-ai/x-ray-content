@@ -1,3 +1,5 @@
+using XRay.Content.Types;
+
 namespace XRay.Content.Internal.Html;
 
 /// <summary>What a structure node holds.</summary>
@@ -28,11 +30,15 @@ internal sealed class StructureNode
     public string? Language;              // Code
     public string? Src;                   // Image
     public string? Description;           // Image
-    public List<List<string>>? Cells;     // Table
+    public HtmlTable? Table;              // Table
 
     public int Parent = -1;
     public List<int> Children = new();
 }
+
+/// <summary>A table as the source marks it up: the dense cells, and the grid with spans and
+/// <c>&lt;th&gt;</c> roles they were laid out from.</summary>
+internal sealed record HtmlTable(List<List<string>> Cells, TableGrid Grid);
 
 /// <summary>
 /// Builds a document structure during the converter's DOM walk.
@@ -98,8 +104,8 @@ internal sealed class HtmlStructureCollector
         Add(new StructureNode { Kind = StructureKind.ListItem, Text = text }, parent);
     }
 
-    public void PushTable(List<List<string>> cells) =>
-        Add(new StructureNode { Kind = StructureKind.Table, Cells = cells });
+    public void PushTable(HtmlTable table) =>
+        Add(new StructureNode { Kind = StructureKind.Table, Table = table });
 
     public void PushImage(string? src, string? description) =>
         Add(new StructureNode

@@ -27,7 +27,8 @@ public sealed class JatsExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string jats = XmlPullReader.Decode(content);
+        var decoded = SourceText.DecodeXml(content);
+        string jats = decoded.Text;
         var jm = ExtractAllMetadata(jats, config.SecurityLimits);
 
         var metadata = new Metadata();
@@ -71,6 +72,7 @@ public sealed class JatsExtractor : IExtractor
         if (jm.Doi is not null)
             doc.PushUri(new ExtractedUri { Url = $"https://doi.org/{jm.Doi}", Label = $"DOI: {jm.Doi}", Kind = UriKind.Citation });
 
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "jats", "JATS source");
         return doc;
     }
 

@@ -52,16 +52,50 @@ public sealed class InternalDocumentBuilder
         return PushSimple(ElementKind.Table(tableIndex), "", page, bbox, new(), null, null);
     }
 
-    public uint PushTableFromCells(IReadOnlyList<List<string>> cells, uint? page, BoundingBox? bbox)
+    public uint PushTableFromCells(IReadOnlyList<List<string>> cells, uint? page, BoundingBox? bbox) =>
+        PushTableFromCells(cells, null, page, bbox);
+
+    /// <summary>
+    /// Push a table whose source also declares its column labels: a format that marks a cell as a
+    /// column label says something the cell text cannot, so the labels travel on
+    /// <see cref="Table.Columns"/>. Pass <c>null</c> when the source declares none.
+    /// </summary>
+    public uint PushTableFromCells(
+        IReadOnlyList<List<string>> cells, List<string>? columns, uint? page, BoundingBox? bbox)
     {
         var table = new Table
         {
             Cells = cells.Select(r => new List<string>(r)).ToList(),
             Markdown = CellsToMarkdown(cells),
             PageNumber = page ?? 0,
-            BoundingBox = null,
+            BoundingBox = bbox,
+            Columns = columns,
         };
         return PushTable(table, page, bbox);
+    }
+
+    /// <summary>
+    /// Push a table read from a source with merged cells and per-cell header roles.
+    /// <paramref name="cells"/> is the dense projection of <paramref name="grid"/>. The first row
+    /// becomes <see cref="Table.Columns"/> when every cell in it is a header; the grid is kept only
+    /// when it says something the dense cells do not. Port of <c>SourceTable::push</c>
+    /// (<c>extractors/html.rs</c>).
+    /// </summary>
+    internal uint PushTableFromGrid(IReadOnlyList<List<string>> cells, TableGrid grid, uint? page, BoundingBox? bbox)
+    {
+        bool structured = false, sawFirstRow = false, headerRow = true;
+        foreach (var cell in grid.Cells)
+        {
+            structured |= cell.IsHeader || cell.RowSpan > 1 || cell.ColSpan > 1;
+            if (cell.Row != 0) continue;
+            sawFirstRow = true;
+            headerRow &= cell.IsHeader;
+        }
+
+        var columns = sawFirstRow && headerRow ? new List<string>(cells[0]) : null;
+        uint element = PushTableFromCells(cells, columns, page, bbox);
+        if (structured) _doc.Tables[^1].RetainedGrid = grid;
+        return element;
     }
 
     public uint PushImage(string? description, ExtractedImage image, uint? page, BoundingBox? bbox)
@@ -92,7 +126,18 @@ public sealed class InternalDocumentBuilder
     }
 
     public uint PushFootnoteDefinition(string text, string key, uint? page) =>
-        PushSimple(ElementKind.FootnoteDefinition, text, page, null, new(), null, key);
+        PushFootnoteDefinition(text, new(), key, page);
+
+    /// <summary>
+    /// Push a footnote definition with formatting. A definition is not body text: it goes to the
+    /// footnote layer, from where each renderer writes it after the body.
+    /// </summary>
+    internal uint PushFootnoteDefinition(string text, List<TextAnnotation> annotations, string key, uint? page)
+    {
+        uint index = PushSimple(ElementKind.FootnoteDefinition, text, page, null, annotations, null, key);
+        SetLayer(index, ContentLayer.Footnote);
+        return index;
+    }
 
     public uint PushCommentDefinition(string text, string key, uint? page) =>
         PushSimple(ElementKind.CommentDefinition, text, page, null, new(), null, key);
@@ -151,6 +196,10 @@ public sealed class InternalDocumentBuilder
         PushContainerStart(ElementKind.GroupStart, page, attrs);
     }
 
+    /// <summary>Start one entry of a repeated collection, such as an item of a JSON array. Markdown separates
+    /// consecutive ones with a thematic break. Close it with <see cref="PushGroupEnd"/>.</summary>
+    internal void PushRecordStart() => PushGroupStart(InternalElement.RecordGroupLabel, null);
+
     public void PushGroupEnd() => PushContainerEnd(ElementKind.GroupEnd);
 
     public void PushRelationship(uint source, RelationshipTarget target, RelationshipKind kind) =>
@@ -182,6 +231,13 @@ public sealed class InternalDocumentBuilder
     public void SetAttributes(uint index, Dictionary<string, string> attributes)
     {
         if (index < _doc.Elements.Count) _doc.Elements[(int)index].Attributes = attributes;
+    }
+
+    /// <summary>Set one attribute, keeping the others.</summary>
+    internal void MergeAttribute(uint index, string key, string value)
+    {
+        if (index < _doc.Elements.Count)
+            (_doc.Elements[(int)index].Attributes ??= new Dictionary<string, string>())[key] = value;
     }
 
     public void SetAnnotations(uint index, List<TextAnnotation> annotations)

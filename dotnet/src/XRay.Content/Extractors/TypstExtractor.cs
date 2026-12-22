@@ -14,7 +14,7 @@ namespace XRay.Content.Extractors;
 /// </summary>
 public sealed partial class TypstExtractor : IExtractor
 {
-    public IEnumerable<string> SupportedMimeTypes => new[] { "application/x-typst", "text/x-typst" };
+    public IEnumerable<string> SupportedMimeTypes => new[] { "text/vnd.typst", "application/x-typst", "text/x-typst" };
     public int Priority => 50;
 
     // The hash is optional: inside `#figure(...)` the call is written bare, as `image("…")`.
@@ -28,11 +28,13 @@ public sealed partial class TypstExtractor : IExtractor
 
     public InternalDocument Extract(ReadOnlySpan<byte> content, string mimeType, ExtractionConfig config)
     {
-        string text = Encoding.UTF8.GetString(content);
+        var decoded = SourceText.Decode(content);
+        string text = decoded.Text;
         var metadata = ExtractMetadata(text);
         var doc = BuildInternalDocument(text);
         doc.MimeType = mimeType;
         doc.Metadata = metadata;
+        SourceText.WarnIfLossy(doc.ProcessingWarnings, decoded, "typst", "Typst source");
         return doc;
     }
 
@@ -449,23 +451,134 @@ public sealed partial class TypstExtractor : IExtractor
         var cm = ColumnsRe().Match(tableStr);
         if (cm.Success && int.TryParse(cm.Groups[1].Value, out var nc)) numCols = nc;
 
-        var cells = new List<string>();
+        var cells = new List<(string Text, int Offset)>();
         bool inBracket = false;
+        int cellStart = 0;
         var cell = new StringBuilder();
-        foreach (char ch in tableStr)
+        for (int i = 0; i < tableStr.Length; i++)
         {
-            if (ch == '[') { inBracket = true; cell.Clear(); }
-            else if (ch == ']' && inBracket) { cells.Add(cell.ToString().Trim()); inBracket = false; cell.Clear(); }
+            char ch = tableStr[i];
+            if (ch == '[') { inBracket = true; cellStart = i; cell.Clear(); }
+            else if (ch == ']' && inBracket) { cells.Add((cell.ToString().Trim(), cellStart)); inBracket = false; cell.Clear(); }
             else if (inBracket) cell.Append(ch);
         }
         if (cells.Count == 0) return;
 
         int effCols = numCols > 0 ? numCols : cells.Count;
+        var header = ExplicitTableHeaderRange(tableStr);
+        int headerRow = -1;
         var rows = new List<List<string>>();
         for (int i = 0; i < cells.Count; i += effCols)
-            rows.Add(cells.GetRange(i, Math.Min(effCols, cells.Count - i)));
-        builder.PushTableFromCells(rows, null, null);
+        {
+            var row = cells.GetRange(i, Math.Min(effCols, cells.Count - i));
+            if (headerRow < 0 && header is var (from, to) && row.Count == effCols
+                && row.TrueForAll(c => c.Offset >= from && c.Offset < to))
+            {
+                headerRow = rows.Count;
+            }
+            rows.Add(row.ConvertAll(c => c.Text));
+        }
+
+        // The header may be written after body cells; it is the first row all the same.
+        List<string>? columns = null;
+        if (headerRow >= 0)
+        {
+            columns = new List<string>(rows[headerRow]);
+            rows.Insert(0, rows[headerRow]);
+            rows.RemoveAt(headerRow + 1);
+        }
+        builder.PushTable(new Table
+        {
+            Cells = rows,
+            Columns = columns,
+            HasHeader = columns is not null,
+            Markdown = Rendering.RenderCommon.RenderTableMarkdown(rows, columns is not null),
+        }, null, null);
     }
+
+    /// <summary>
+    /// The arguments of <c>table.header(...)</c>, or of its imported <c>header(...)</c> alias, outside
+    /// cell content, strings and comments; <c>null</c> when the table declares no header. Port of
+    /// <c>explicit_table_header_range</c>.
+    /// </summary>
+    private static (int From, int To)? ExplicitTableHeaderRange(string s)
+    {
+        int brackets = 0;
+        for (int i = 0; i < s.Length;)
+        {
+            Cancel.Every(i, 0xFFF);
+            if (s[i] == '"') { i = SkipTypstString(s, i); continue; }
+            if (brackets == 0 && SkipTypstComment(s, i) is { } next) { i = next; continue; }
+
+            if (s[i] == '[') brackets++;
+            else if (s[i] == ']') brackets = Math.Max(0, brackets - 1);
+            else if (brackets == 0 && (CallOpenAt(s, i, "table.header") ?? CallOpenAt(s, i, "header")) is { } open)
+                return MatchingTypstParenthesis(s, open) is { } close ? (open + 1, close) : null;
+            i++;
+        }
+        return null;
+    }
+
+    /// <summary>The index after the string literal that opens at <paramref name="open"/>.</summary>
+    private static int SkipTypstString(string s, int open)
+    {
+        int i = open + 1;
+        while (i < s.Length && s[i] != '"') i += s[i] == '\\' ? 2 : 1;
+        return Math.Min(i + 1, s.Length);
+    }
+
+    /// <summary>The index after a line comment or a nested block comment at <paramref name="i"/>, or
+    /// <c>null</c> when none starts there.</summary>
+    private static int? SkipTypstComment(string s, int i)
+    {
+        if (string.CompareOrdinal(s, i, "//", 0, 2) == 0)
+        {
+            int newline = s.IndexOf('\n', i);
+            return newline < 0 ? s.Length : newline + 1;
+        }
+        if (string.CompareOrdinal(s, i, "/*", 0, 2) != 0) return null;
+
+        int depth = 1;
+        i += 2;
+        while (i < s.Length && depth > 0)
+        {
+            if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0) { depth++; i += 2; }
+            else if (string.CompareOrdinal(s, i, "*/", 0, 2) == 0) { depth--; i += 2; }
+            else i++;
+        }
+        return i;
+    }
+
+    /// <summary>The opening parenthesis of a call to <paramref name="name"/> at <paramref name="i"/>.</summary>
+    private static int? CallOpenAt(string s, int i, string name)
+    {
+        if (string.CompareOrdinal(s, i, name, 0, name.Length) != 0 || (i > 0 && IsTypstIdentifierChar(s[i - 1]))) return null;
+
+        int next = i + name.Length;
+        while (next < s.Length && char.IsWhiteSpace(s[next])) next++;
+        return next < s.Length && s[next] == '(' ? next : null;
+    }
+
+    private static int? MatchingTypstParenthesis(string s, int open)
+    {
+        int parentheses = 1, brackets = 0;
+        for (int i = open + 1; i < s.Length;)
+        {
+            Cancel.Every(i, 0xFFF);
+            if (s[i] == '"') { i = SkipTypstString(s, i); continue; }
+            if (SkipTypstComment(s, i) is { } next) { i = next; continue; }
+
+            if (s[i] == '[') brackets++;
+            else if (s[i] == ']') brackets = Math.Max(0, brackets - 1);
+            else if (brackets == 0 && s[i] == '(') parentheses++;
+            else if (brackets == 0 && s[i] == ')' && --parentheses == 0) return i;
+            i++;
+        }
+        return null;
+    }
+
+    private static bool IsTypstIdentifierChar(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' || c > '\x7F';
 
     // ── inline annotations (byte-based) ─────────────────────────────────────
 

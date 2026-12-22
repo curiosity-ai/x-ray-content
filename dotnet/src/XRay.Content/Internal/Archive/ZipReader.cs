@@ -87,13 +87,12 @@ internal static class ZipReader
     /// <summary>
     /// Port of `decode_archive_text`. A member that reaches here has already been judged
     /// textual by its extension, so failing to decode it is not grounds for dropping it —
-    /// the bytes are substituted and the member still appears. An AppleDouble sidecar named
+    /// it is read in the encoding its bytes look like and the member still appears. An AppleDouble sidecar named
     /// `._something.txt` is the case that makes the difference visible: it is binary under a
     /// text extension, and skipping it loses a member the archive listing still announces.
     /// </summary>
     internal static string DecodeArchiveText(byte[] data)
     {
-        string text = TryDecodeUtf8(data) ?? Encoding.UTF8.GetString(data);
-        return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+        return Core.SourceText.Decode(data).Text;
     }
 }
