@@ -90,6 +90,7 @@ internal static class PdfOxideSegments
                 RotationDegrees = span.RotationDegrees,
                 AssignedRole = span.Mcid is { } mcid && headingRoles is not null
                     && headingRoles.TryGetValue(mcid, out byte level) ? level : null,
+                InkXRange = span.InkXRange is { } ink ? (ink.Start, ink.End, span.Bbox.X, span.Bbox.Width) : null,
             });
         }
         return PdfStructure.DedupeRedrawnSegments(WithoutObliqueWatermarks(segments));

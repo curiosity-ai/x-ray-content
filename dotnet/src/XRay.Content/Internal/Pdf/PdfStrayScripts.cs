@@ -3,8 +3,8 @@ namespace XRay.Content.Internal.Pdf;
 /// <summary>
 /// Joins a raised or lowered run that ended up in another paragraph to the line of the run it is set
 /// against, once paragraphs are grouped, and joins the two halves of a row such a run had cut apart.
-/// Ported from <c>xberg/src/pdf/structure/pipeline/stray_scripts.rs</c>. Not ported: nested script
-/// stacks, and measured ink extents, for which a run's advance stands in.
+/// Ported from <c>xberg/src/pdf/structure/pipeline/stray_scripts.rs</c>. The runs of a nested stack
+/// (<see cref="PdfScriptStack"/>) stand behind their base already and take no part.
 /// </summary>
 internal static class PdfStrayScripts
 {
@@ -99,9 +99,10 @@ internal static class PdfStrayScripts
         Array.Fill(parents, -1);
         float largest = 0;
         foreach (var segment in segments) if (float.IsFinite(segment.FontSize)) largest = Math.Max(largest, segment.FontSize);
-        var ends = Sorted(segments, s => s.UprightAdvanceExtent().End);
+        var stacked = Stacked(segments);
+        var ends = Sorted(segments, s => s.UprightInkExtent().End, stacked);
         var lines = Sorted(segments, s => s.UprightBaseline());
-        foreach (var unit in Units(segments, largest))
+        foreach (var unit in Units(segments, largest, stacked))
         {
             Cancel.ThrowIfRequested();
             int parent = BaseOf(segments, ends, lines, largest, unit);
@@ -110,11 +111,26 @@ internal static class PdfStrayScripts
         return parents;
     }
 
-    private static (float At, int Index)[] Sorted(List<SegmentData> segments, Func<SegmentData, float> at)
+    /// <summary>The bases and members of nested stacks, or null when there are none.</summary>
+    private static bool[]? Stacked(List<SegmentData> segments)
+    {
+        bool[]? stacked = null;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            if (PdfScriptStack.MembersAt(segments, i) is not { } members) continue;
+            stacked ??= new bool[segments.Count];
+            stacked[i] = true;
+            foreach (int member in members) stacked[member] = true;
+        }
+        return stacked;
+    }
+
+    private static (float At, int Index)[] Sorted(
+        List<SegmentData> segments, Func<SegmentData, float> at, bool[]? without = null)
     {
         var sorted = new List<(float At, int Index)>(segments.Count);
         for (int i = 0; i < segments.Count; i++)
-            if (at(segments[i]) is var value && float.IsFinite(value)) sorted.Add((value, i));
+            if (without?[i] != true && at(segments[i]) is var value && float.IsFinite(value)) sorted.Add((value, i));
         sorted.Sort();
         return sorted.ToArray();
     }
@@ -135,9 +151,9 @@ internal static class PdfStrayScripts
     /// Runs at one size on one line, each starting where the one before ends. A unit that touches
     /// two runs on one side is left out whole.
     /// </summary>
-    private static List<List<int>> Units(List<SegmentData> segments, float largest)
+    private static List<List<int>> Units(List<SegmentData> segments, float largest, bool[]? stacked)
     {
-        var starts = Sorted(segments, s => s.UprightAdvanceExtent().Start);
+        var starts = Sorted(segments, s => s.UprightAdvanceExtent().Start, stacked);
         var next = new int[segments.Count];
         Array.Fill(next, -1);
         var joins = new int[segments.Count];
@@ -189,7 +205,7 @@ internal static class PdfStrayScripts
         {
             var run = segments[candidate];
             if (!(run.FontSize > head.FontSize) || unit.Contains(candidate) || !PdfScripts.IsSizedAndShifted(run, head)) continue;
-            float distance = Math.Abs(start - run.UprightAdvanceExtent().End);
+            float distance = Math.Abs(start - run.UprightInkExtent().End);
             if (distance < nearest) (second, nearest, parent) = (nearest, distance, candidate);
             else second = Math.Min(second, distance);
         }
@@ -201,6 +217,7 @@ internal static class PdfStrayScripts
 
         var last = segments[unit[^1]];
         var (carrierStart, carrierEnd) = carrier.UprightAdvanceExtent();
+        var (inkStart, inkEnd) = carrier.UprightInkExtent();
         float unitEnd = last.UprightAdvanceExtent().End, line = carrier.UprightBaseline();
         float margin = size * PdfScripts.EdgeMaxOffsetEm, touch = size * PdfScripts.EdgeMinShiftEm;
         bool lone = carrier.Text.Count(c => !char.IsWhiteSpace(c)) == 1;
@@ -216,8 +233,8 @@ internal static class PdfStrayScripts
             if (run.FontSize > head.FontSize && offset <= touch)
             {
                 bool spans = left < start - margin && right > start + margin
-                    && Math.Min(right, carrierEnd) - Math.Max(left, carrierStart) <= margin;
-                bool interposed = left > carrierStart + touch && left < start - touch;
+                    && Math.Min(right, inkEnd) - Math.Max(left, inkStart) <= margin;
+                bool interposed = left > inkStart + touch && left < start - touch;
                 bool crossed = left > start + touch && left < unitEnd - touch;
                 if (spans || interposed || crossed) return -1;
             }

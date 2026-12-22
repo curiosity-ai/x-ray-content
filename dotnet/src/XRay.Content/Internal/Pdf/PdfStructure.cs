@@ -34,6 +34,12 @@ public sealed class SegmentData
     internal (string Text, List<int> Offsets)? InferredSpaces;
 
     /// <summary>
+    /// Where the visible glyphs start and end, with the <see cref="X"/> and <see cref="Width"/> the
+    /// range was measured for: it is void once the segment moved or was resized.
+    /// </summary>
+    internal (float Start, float End, float X, float Width)? InkXRange;
+
+    /// <summary>
     /// Heading level (1-6) the PDF structure tree assigned, or <c>null</c> when it is unknown and
     /// must be inferred from font-size clustering.
     /// </summary>
@@ -86,6 +92,14 @@ public sealed class SegmentData
         float start = UprightOrigin().Advance;
         return (start, start + Width);
     }
+
+    /// <summary>
+    /// (start, end) of the visible glyphs, without the spacing after the last one and the padding
+    /// spaces the advance holds (Rust <c>upright_ink_extent</c>).
+    /// </summary>
+    internal (float Start, float End) UprightInkExtent() =>
+        InkXRange is { } ink && IsUnrotated && ink.X == X && ink.Width == Width
+            ? (ink.Start, ink.End) : UprightAdvanceExtent();
 
     /// <summary>(low, high) along the axis its visual lines stack on.</summary>
     public (float Low, float High) UprightCrossExtent()
@@ -344,8 +358,8 @@ public static partial class PdfStructure
             // the unfiltered page segments upstream, `filter_segments_by_table_bboxes` only
             // afterwards).
             var gapYs = ComputeParagraphGapYs(allPageSegments[i]);
-            var segs = OrderSegmentsInReadingFrames(
-                PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i])));
+            var segs = PdfScriptStack.PlaceAfterBases(OrderSegmentsInReadingFrames(
+                PdfTableCoverage.Uncarried(allPageSegments[i], PdfTableCoverage.Of(coverageByPage[i]))));
             var paras = new List<PdfParagraph>();
             foreach (var (prose, listing) in PdfNumberedListing.Split(segs))
                 if (prose is null) paras.Add(listing!);

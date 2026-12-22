@@ -70,7 +70,11 @@ internal static class PdfScriptRun
             (_left, _right) = anchor.UprightAdvanceExtent();
         }
 
-        public bool CarriesScript(SegmentData script)
+        /// <param name="script">The run in question.</param>
+        /// <param name="stacked">
+        /// The run is a member of a nested stack, which goes further off the line than a single mark.
+        /// </param>
+        public bool CarriesScript(SegmentData script, bool stacked = false)
         {
             var row = Anchor;
             string text = row.Text.Trim();
@@ -82,7 +86,11 @@ internal static class PdfScriptRun
                 || !float.IsFinite(_left) || !float.IsFinite(_right))
                 return false;
             float delta = Math.Abs(row.UprightBaseline() - script.UprightBaseline());
-            return OffsetFits(row, script, delta, row.FontSize)
+            bool offsetFits = stacked
+                ? delta > 0f && delta <= row.FontSize * RowMaxBaselineFontFactor
+                    && script.FontSize <= row.FontSize * MaxFontSizeRatio
+                : OffsetFits(row, script, delta, row.FontSize);
+            return offsetFits
                 && ForwardGapFits(_left, _right, script.UprightAdvanceExtent().Start, row.FontSize);
         }
 

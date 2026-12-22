@@ -148,6 +148,10 @@ public static partial class PdfStructure
         var current = new List<SegmentData>();
         bool singleVisualLine = true;
         PdfScriptRun.VisualRow? row = null;
+        // The nested script stack the runs being read belong to, by the index of its base.
+        List<int>? stack = null;
+        int stackBase = -1, stackEnd = -1;
+        bool stackExceedsRow = false;
 
         void Close()
         {
@@ -161,8 +165,22 @@ public static partial class PdfStructure
         {
             Cancel.Every(lineIdx, 0xFF);
             var line = lines[lineIdx];
-            bool isRowScript = row is not null && row.CarriesScript(line);
-            if (current.Count > 0 && StartsNewParagraph(lineIdx, line, isRowScript)) Close();
+            if (lineIdx > stackEnd)
+            {
+                stack = null;
+                if (lineIdx > 0 && line.FontSize < lines[lineIdx - 1].FontSize
+                    && PdfScriptStack.MembersAt(lines, lineIdx - 1) is { } members && members.Contains(lineIdx))
+                {
+                    (stack, stackBase, stackEnd) = (members, lineIdx - 1, members.Max());
+                    stackExceedsRow = members.Exists(m => PdfScriptStack.ExceedsRowReach(lines[stackBase], lines[m]));
+                }
+            }
+            bool inStack = stack is not null && stack.Contains(lineIdx);
+            // A sign that hangs from another script may lie beyond the row of the base, and stays with it.
+            bool inExtendedStack = inStack && stackExceedsRow && stackBase >= lineIdx - current.Count
+                && lines[stackBase].HasSameRotation(line) && lines[stackBase].AssignedRole == line.AssignedRole;
+            bool isRowScript = inExtendedStack || (row is not null && row.CarriesScript(line, inStack));
+            if (current.Count > 0 && StartsNewParagraph(lineIdx, line, isRowScript, inExtendedStack)) Close();
 
             if (row is not null && (isRowScript || OnOneBaseline(row.Anchor, line))) row.Include(line);
             else row = new PdfScriptRun.VisualRow(line);
@@ -174,7 +192,7 @@ public static partial class PdfStructure
         KeepAdjacentNumberedEntriesAsList(paragraphs);
         return paragraphs;
 
-        bool StartsNewParagraph(int index, SegmentData line, bool isRowScript)
+        bool StartsNewParagraph(int index, SegmentData line, bool isRowScript, bool inExtendedStack)
         {
             var prev = current[^1];
             // A run drawn in a different frame is a sideways caption or axis label, never a
@@ -197,7 +215,7 @@ public static partial class PdfStructure
                 && !IsInlineStyleTransition(singleVisualLine, prev, line, INLINE_STYLE_MAX_FORWARD_GAP_FONT_FACTOR))
                 return true;
 
-            bool startsNewLine = !OnOneBaseline(prev, line) && !PdfScriptRun.IsScriptRunOf(prev, line);
+            bool startsNewLine = !inExtendedStack && !OnOneBaseline(prev, line) && !PdfScriptRun.IsScriptRunOf(prev, line);
             string wholeLine = lineTexts[index];
             bool continuesHeading = false;
             if (startsNewLine)
@@ -238,7 +256,7 @@ public static partial class PdfStructure
             }
             // A heading's own leading is wider than the body's, so an accepted continuation may
             // cross a gap.
-            if (!continuesHeading && !runsOnInNextColumn
+            if (!continuesHeading && !runsOnInNextColumn && !inExtendedStack
                 && CrossesGap(gaps, prev.UprightBaseline(), line.UprightBaseline()))
                 return true;
             return startsNewLine && EndsItalicOutlineHeading(current, line);
@@ -683,6 +701,7 @@ public static partial class PdfStructure
             && next.Lines[0].BaselineY < current.Lines[^1].BaselineY
             && CrossesGap(gaps, next.Lines[0].BaselineY, current.Lines[^1].BaselineY))
             return false;
+        if (PageNumberBeforeGap(current, next, gaps)) return false;
 
         // A numbered section heading is not joined to what follows it unless it is still wrapping:
         // both lines end at one edge, or its line fills the column and the next opens in lowercase.
@@ -694,6 +713,24 @@ public static partial class PdfStructure
             if (line.Segments.Count > 0 && line.Segments[^1].UprightAdvanceExtent().End is var end && float.IsFinite(end))
                 nextRightEdge = Math.Max(nextRightEdge, end);
         return StartsWithLowercaseContinuation(next) && HeadingFillsColumn(boundaryPrev, nextRightEdge);
+    }
+
+    /// <summary>
+    /// A lone page number above a measured gap: a nested stack kept together below it no longer leaves
+    /// the fragment that used to hold the two apart.
+    /// </summary>
+    private static bool PageNumberBeforeGap(PdfParagraph current, PdfParagraph next, float[] gaps)
+    {
+        if (current.Lines.Count != 1 || current.Lines[0].Segments.Count != 1 || next.Lines.Count == 0
+            || PdfPageNumber.ClassifyPageNumberText(current.Lines[0].Segments[0].Text)?.Convention != PageNumberConvention.BareDigits
+            || !(next.Lines[0].BaselineY < current.Lines[0].BaselineY)
+            || !CrossesGap(gaps, next.Lines[0].BaselineY, current.Lines[0].BaselineY))
+            return false;
+        var segments = new List<SegmentData>();
+        foreach (var line in next.Lines) segments.AddRange(line.Segments);
+        for (int i = 2; i < segments.Count; i++)
+            if (PdfScriptStack.OuterSignParent(segments, i) is not null) return true;
+        return false;
     }
 
     /// <summary>The rest of a heading whose last line fell under the size gate.</summary>

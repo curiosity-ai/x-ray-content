@@ -89,17 +89,17 @@ internal static class PdfScriptOrder
         spans.AddRange(ordered);
     }
 
-    private static bool IsListMarker(string text) => text.Trim() is
+    internal static bool IsListMarker(string text) => text.Trim() is
         "\u2022" or "\u25A0" or "\u25AA" or "\u25CF" or "\u25E6" or "\u00B7" or "\u2013" or "\u2014" or "-";
 
-    private static bool IsPhrase(string text)
+    internal static bool IsPhrase(string text)
     {
         string trimmed = text.Trim();
         return trimmed.EnumerateRunes().Count() > 3 || trimmed.Any(char.IsWhiteSpace);
     }
 
     /// <summary>For each span the baseline and index of the span it is raised over, or null.</summary>
-    private static (float Y, int Index)?[] Bases(List<OxTextSpan> spans)
+    internal static (float Y, int Index)?[] Bases(List<OxTextSpan> spans)
     {
         int n = spans.Count;
         var result = new (float Y, int Index)?[n];
