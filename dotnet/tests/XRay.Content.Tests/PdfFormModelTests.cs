@@ -193,4 +193,29 @@ public class PdfFormModelTests
         Assert.Equal("Alpha, Gamma", fields["topics"].Value);
         Assert.True(fields["topics"].MultiSelect);
     }
+
+    /// <summary>The Rust form extractor writes what a choice shows (`map_choice_value`, extractors/forms.rs).</summary>
+    [Theory]
+    [InlineData("/V(DE)/Opt[[(DE)(Germany)][(FR)(France)]]", "Germany")]
+    [InlineData("/V[(a)(c)]/Opt[[(a)(Alpha)][(b)(Beta)][(c)(Gamma)][(c)(Delta)]]", "Alpha, Gamma")]
+    [InlineData("/V(other)/Opt[(plain)[(b)(Beta)]]", "other")]
+    [InlineData("/V(DE)", "DE")]
+    public void AChoiceIsWrittenAsItsDisplayText(string entries, string expected) =>
+        Assert.Equal(expected, Assert.Single(PdfFormFields.Extract(Open($"<<{Widget}/FT/Ch/T(country){entries}>>"))).Value);
+
+    [Fact]
+    public void AFieldTakesItsTypeValueAndOptionsFromTheFieldAboveIt()
+    {
+        var builder = new SyntheticPdf();
+        builder.Add("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[6 0 R]>>>>");
+        builder.Add("<</Type/Pages/Kids[3 0 R]/Count 1>>");
+        builder.Add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Annots[7 0 R]>>");
+        builder.Add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+        builder.AddStream("", "BT ET");
+        builder.Add("<</T(land)/FT/Ch/V(DE)/Opt[[(DE)(Germany)]]/Kids[7 0 R]>>");
+        builder.Add($"<<{Widget}/T(first)/Parent 6 0 R>>");
+        var fields = PdfFormFields.Extract(PdfDocument.Open(builder.Build()));
+        Assert.Equal(["land.first", "land"], fields.ConvertAll(f => f.FullName));
+        Assert.All(fields, f => Assert.Equal("Germany", f.Value));
+    }
 }
