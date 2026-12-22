@@ -76,6 +76,25 @@ public class PdfLostTextTests
         Assert.DoesNotContain("2312.13591", markdown);
     }
 
+    /// <summary>
+    /// A producer that places every glyph rounds, and the metrics of a standard font are the real ones,
+    /// so a gap of a hundred-thousandth of a point is no word space.
+    /// </summary>
+    [Fact]
+    public void GlyphsPlacedOneByOneInAStandardFontMakeWords()
+    {
+        var widths = new Dictionary<char, int>
+            { ['S'] = 667, ['u'] = 556, ['p'] = 556, ['l'] = 222, ['i'] = 222, ['e'] = 556, ['r'] = 333, [' '] = 278, ['T'] = 611, ['o'] = 556, ['.'] = 278, ['E'] = 667 };
+        double x = 72;
+        var glyphs = new List<(double, double, string)>();
+        foreach (char c in "Supplier S.E. To Supplier")
+        {
+            glyphs.Add((Math.Round(x, 5), 700, c.ToString()));
+            x += widths[c] * 11 / 1000.0 - 0.00001;
+        }
+        Assert.Equal("Supplier S.E. To Supplier", Extract(Pdf([.. glyphs]), OutputFormat.Plain).Content.Trim());
+    }
+
     // ── table areas ──
 
     private static SegmentData Segment(float x, float y, string text, float width = 0) =>
