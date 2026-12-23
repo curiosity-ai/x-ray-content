@@ -1,3 +1,4 @@
+using XRay.Content.Internal.Archive;
 using XRay.Content.Types;
 
 namespace XRay.Content.Core;
@@ -101,6 +102,7 @@ public sealed class Extractor
                 // image's recognised text be inserted where the image sits, so every renderer
                 // places it inline rather than appending it to the end of the document.
                 Ocr.OcrProcessor.Process(internalDoc, bytes, mimeType, config);
+                if (config.PageTexts is { } pageTexts && !ArchiveDocument.IsNested) LaidOutPages.Assign(internalDoc, pageTexts);
                 Cancel.ThrowIfRequested();
                 var extracted = Derive.DeriveExtractionResult(
                     internalDoc, config.IncludeDocumentStructure, config.OutputFormat, config.HtmlOutput,

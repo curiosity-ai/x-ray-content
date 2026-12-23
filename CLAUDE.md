@@ -141,6 +141,22 @@ opt-in and `[JsonIgnore]`, like `ExtractedDocument.FormattedContent`, so nothing
 format or the goldens changes. A page whose elements are not marked with its number — a workbook,
 whose extractor supplies `PrebuiltPages` already rendered — keeps the content it came with.
 
+#### Pages of a document that states none
+
+A Word, RTF or ODT file flows, so its extractor knows no pages. `ExtractionConfig.PageTexts` takes the text of each page
+from whoever laid the file out (`WordProcessingPages.PageTexts` of X-Ray.Office) and `Core/LaidOutPages` finds the page ends
+in the element stream by aligning the words of both. It builds `InternalDocument.PagedView`, a copy whose elements are each
+on one page, and `Derive` renders the pages from that; `Elements` and `Content` stay whole. Rules worth keeping:
+
+- **The texts are evidence, never content.** What a page says comes from the elements. A word with no match (an equation, a
+  generated number) goes with what is around it.
+- **A table row is aligned cell by cell** between the page it starts on and the one the next row does: the cells of a tall row
+  run side by side, so the page order interleaves what the document has one after the other.
+- **Pages never go backwards.** A single matched word far from its neighbours is dropped (`DropStrayMatches`).
+- A file inside the document (`ArchiveDocument.IsNested`) does not get the outer file's pages.
+
+Over the 428 Word-type fixtures (5,199 pages), 97.5% of the words are on the page X-Ray.Office draws them on and 0.01% are on none.
+
 #### One extraction, both shapes
 
 A caller that stores a document twice — as text to index and as markup to read — would otherwise run

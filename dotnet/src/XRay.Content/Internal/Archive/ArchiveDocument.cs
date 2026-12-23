@@ -16,6 +16,9 @@ internal static class ArchiveDocument
 
     [ThreadStatic] private static int _depth;
 
+    /// <summary>Whether what is being extracted now is a file inside another one.</summary>
+    internal static bool IsNested => _depth > 0;
+
     /// <summary>
     /// Reads an archive and builds its document under the extraction's one budget: the enclosing archive's,
     /// or a new one when this is the outermost.

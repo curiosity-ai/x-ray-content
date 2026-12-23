@@ -108,6 +108,19 @@ public sealed class ExtractionConfig
     public bool RenderPagesInOutputFormat { get; set; }
 
     /// <summary>
+    /// The text of each page of a document that does not state its own pages (Word, RTF, OpenDocument text), as the
+    /// layout engine that paginated it placed it, without running heads and feet.
+    /// </summary>
+    /// <remarks>
+    /// The pages of the result are then those pages: every element is put on the page its text is on, and a paragraph
+    /// or table that crosses one is cut there, with a table's header row repeated. The document's own content does not
+    /// change. <c>WordProcessingPages.PageTexts</c> of X-Ray.Office gives this list. It applies to the document itself,
+    /// not to the files inside it. Not part of the wire format: it describes the input.
+    /// </remarks>
+    [JsonIgnore]
+    public IReadOnlyList<string>? PageTexts { get; set; }
+
+    /// <summary>
     /// Keep the bytes of the images an extractor finds, in <c>ExtractedDocument.Images</c>.
     /// </summary>
     /// <remarks>
