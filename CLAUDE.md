@@ -542,7 +542,7 @@ usual parse failure. Detection: `8BPS` in `Mime.SniffMagic`, and `psd`/`psb` in 
   depth, channel count, resolution, ICC profile, channel and path names, layer comps, slices (whose
   URLs also become `Uris`), fonts, linked file names and the outer document's layer counts.
 
-**The version lives in one place**: `XRayPsdVersion` in `XRay.Content.csproj`. It points at the published X-Ray.Psd (26.12.9820); to
+**The version lives in one place**: `XRayPsdVersion` in `XRay.Content.csproj`. It points at the published X-Ray.Psd (26.12.9850); to
 build against an unpublished one, pack the library and pass `-p:XRayPsdVersion=<v>` with
 `-p:RestoreAdditionalProjectSources=<feed>` (the csproj comment has the commands). Tests: `PsdExtractorTests` (fixtures from
 `test_documents/psd/`, skipped when absent) and `SyntheticPsd`, a trimmed writer from Patchy's test
@@ -708,8 +708,7 @@ deviation rather than a port:
    implementations.** Do not write one. The tests guard the *flow* — gating, placement,
    budgets, failure handling — not the recognition.
 2. **It breaks the "pure managed" convention.** `NanoOCR` and `PaddleOCR` bring SkiaSharp for
-   image decoding, which is native (`NanoOCR` 26.12.9638 references PDFium too, for its own PDF
-   reading, which this pass does not use). This is exactly what the Conventions section forbids, and
+   image decoding, which is native. This is exactly what the Conventions section forbids, and
    the reason the feature is **off by default**: a consumer that never sets `Ocr` never loads it.
    Pages are rasterised by `PaddleOCR.Pdf`, with X-Ray.Pdf and no native code: the port's PDF reader
    extracts text and geometry but does not rasterise, and a scanned page's text exists *only* as
