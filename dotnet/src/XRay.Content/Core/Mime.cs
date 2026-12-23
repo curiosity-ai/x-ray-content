@@ -109,13 +109,15 @@ public static class Mime
         if (!IsOle2(content)) return null;
         try
         {
-            return Internal.Cfb.CompoundFile.Open(content).RootClsid.ToString() switch
+            var file = Internal.Cfb.CompoundFile.Open(content);
+            return file.RootClsid.ToString() switch
             {
                 "00020810-0000-0000-c000-000000000046" or "00020820-0000-0000-c000-000000000046"
                     => "application/vnd.ms-excel",
                 "00020906-0000-0000-c000-000000000046" => "application/msword",
                 "64818d10-4f9b-11cf-86ea-00aa00b929e8" => "application/vnd.ms-powerpoint",
-                _ => null,
+                // An X-Ray addition: a Project plan is told by the names of its streams, whatever wrote it.
+                _ => Internal.Project.MppReader.Version(file) is not null ? ProjectMimeType : null,
             };
         }
         catch (Exception e) when (e is InvalidDataException or ArgumentException or IndexOutOfRangeException)
@@ -163,6 +165,10 @@ public static class Mime
         if (MimeSniffers.IsShapefile(content)) return ShpMimeType;
         if (MimeSniffers.IsDxf(content)) return DxfMimeType;
         if (MimeSniffers.StepFamily(content) is { } step) return step;
+
+        // Saved web pages, an X-Ray addition.
+        if (Internal.Web.WebArchiveReader.IsSafari(content)) return Extractors.WebArchiveExtractor.SafariMimeType;
+        if (Internal.Web.WebArchiveReader.IsMhtml(content)) return Extractors.WebArchiveExtractor.MhtmlMimeType;
 
         // UTF-8 text heuristics
         string? text = TryDecodeUtf8(content);
@@ -245,6 +251,8 @@ public static class Mime
         if (fromMagic is null || fromMagic == extensionMime) return extensionMime;
 
         if (fromMagic == "text/plain") return extensionMime;
+        // A saved page is written as a message, and one named as a message is read as it.
+        if (extensionMime == "message/rfc822" && fromMagic == Extractors.WebArchiveExtractor.MhtmlMimeType) return extensionMime;
         // A more specific vocabulary only outranks the generic syntax it is written in when this
         // port can actually extract it: `.atom` and `.gltf` are XML and JSON vocabularies nothing
         // here handles, so a file with one of those extensions is better served as the XML or
@@ -319,6 +327,9 @@ public static class Mime
             "application/vnd.apple.pages" => "application/x-iwork-pages-sffpages",
             "application/vnd.apple.numbers" => "application/x-iwork-numbers-sffnumbers",
             "application/vnd.apple.keynote" => "application/x-iwork-keynote-sffkey",
+            "application/x-project" or "application/x-msproject" or "application/msproject" or "application/mpp" => ProjectMimeType,
+            "multipart/related" or "application/x-mht" or "application/x-mhtml" or "application/mhtml" or "message/x-mhtml" or "text/x-mhtml"
+                => Extractors.WebArchiveExtractor.MhtmlMimeType,
             _ => known,
         };
     }
@@ -329,6 +340,9 @@ public static class Mime
 
     /// <summary>How much of a file upstream reads when checking content against the extension.</summary>
     private const int MagicHeaderBytes = 4096;
+
+    /// <summary>Microsoft Project in all its forms: .mpp, .mpt, .mpx and Project XML.</summary>
+    internal const string ProjectMimeType = "application/vnd.ms-project";
 
     private const string DocbookMimeType = "application/docbook+xml";
     private const string JatsMimeType = "application/x-jats+xml";
@@ -354,6 +368,8 @@ public static class Mime
         }
         string? root = RootStartTag(trimmed);
         if (root is null) return null;
+        // An X-Ray addition: Microsoft Project's XML format is a plan like an .mpp.
+        if (RootLocalNameIs(root, "Project") && Internal.Project.MspdiReader.IsNamespace(RootNamespace(root) ?? "")) return ProjectMimeType;
         if (RootIsInNamespace(root, "http://docbook.org/ns/docbook")) return DocbookMimeType;
         if (RootLocalNameIs(root, "kml") && RootIsInNamespace(root, "http://www.opengis.net/kml/2.2")) return KmlMimeType;
         if (RootLocalNameIs(root, "gpx") && (RootIsInNamespace(root, "http://www.topografix.com/GPX/1/1")
@@ -412,11 +428,13 @@ public static class Mime
     /// root — so the element belongs to it only when the binding it carries is the one its name
     /// uses.
     /// </summary>
-    private static bool RootIsInNamespace(string root, string ns)
+    private static bool RootIsInNamespace(string root, string ns) => RootNamespace(root) == ns;
+
+    private static string? RootNamespace(string root)
     {
         string name = root.TrimStart('<').Split(' ', '\t', '\n', '\r', '>', '/')[0];
         int colon = name.IndexOf(':');
-        return RootAttributeValue(root, colon >= 0 ? $"xmlns:{name[..colon]}" : "xmlns") == ns;
+        return RootAttributeValue(root, colon >= 0 ? $"xmlns:{name[..colon]}" : "xmlns");
     }
 
     /// <summary>
@@ -615,6 +633,8 @@ public static class Mime
         // CGM, binary or clear text, routed to CgmExtractor, an X-Ray addition; neither has a fixed magic number.
         if (XRay.Cgm.CgmDocument.IsCgm(b)) return "image/cgm";
         if (b.StartsWith("{\\rtf"u8)) return "application/rtf";
+        // Microsoft Project's exchange format, an X-Ray addition.
+        if (Internal.Project.MpxReader.IsMpx(b)) return ProjectMimeType;
         if (b.StartsWith((ReadOnlySpan<byte>)[0xFF, 0x4F, 0xFF, 0x51])) return "image/j2c";
         if (b.StartsWith((ReadOnlySpan<byte>)[0, 0, 0, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A])) return "image/jp2";
         if (b.StartsWith((ReadOnlySpan<byte>)[0xFF, 0x57, 0x50, 0x43])) return "application/vnd.wordperfect";
@@ -800,6 +820,8 @@ public static class Mime
         "application/vnd.apple.pages", "application/vnd.apple.numbers", "application/vnd.apple.keynote",
         "application/x-sh", "text/x-sh", "text/x-shellscript", "text/x-python", "text/x-r-source", "text/x-julia",
         "text/vnd.graphviz", "text/x-plantuml",
+        "application/x-project", "application/x-msproject", "application/msproject", "application/mpp",
+        "multipart/related", "application/x-mht", "application/x-mhtml", "application/mhtml", "message/x-mhtml", "text/x-mhtml",
     };
 
     private static Dictionary<string, string> BuildExtTable()
@@ -874,6 +896,11 @@ public static class Mime
         Add("image/vnd.adobe.photoshop", "psd", "psb");
         // Not in upstream's table; added for CgmExtractor, an X-Ray addition.
         Add("image/cgm", "cgm");
+        // Not in upstream's table; added for WebArchiveExtractor, an X-Ray addition.
+        Add(Extractors.WebArchiveExtractor.MhtmlMimeType, "mht", "mhtml");
+        Add(Extractors.WebArchiveExtractor.SafariMimeType, "webarchive");
+        // Not in upstream's table; added for ProjectExtractor, an X-Ray addition.
+        Add(ProjectMimeType, "mpp", "mpt", "mpx");
         Add("text/csv", "csv");
         Add("text/tab-separated-values", "tsv");
         Add("application/json", "json");
