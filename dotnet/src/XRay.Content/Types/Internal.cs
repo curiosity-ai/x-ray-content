@@ -307,6 +307,12 @@ public sealed class InternalDocument
     /// </summary>
     [JsonIgnore] internal uint PageCount { get; set; }
 
+    /// <summary>
+    /// The document cut at its pages, when a layout engine said where they are (<see cref="ExtractionConfig.PageTexts"/>).
+    /// The pages are built from it; everything else from the elements here, which stay whole.
+    /// </summary>
+    [JsonIgnore] internal InternalDocument? PagedView { get; set; }
+
     /// <summary>Whether the elements of a prebuilt page say all it does, so that a page can be rendered
     /// from them as the document is.</summary>
     internal bool RenderPrebuiltPages { get; set; }

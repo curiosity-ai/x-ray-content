@@ -37,14 +37,21 @@ public static class Derive
         string? formatted = RenderFormatted(doc, outputFormat, htmlOutput);
         Cancel.ThrowIfRequested();
 
-        List<PageContent>? pages = doc.PrebuiltPages ?? BuildPages(doc);
+        // Cut where a layout engine put the page breaks, when one did.
+        var paged = doc.PagedView ?? doc;
+        List<PageContent>? pages = doc.PrebuiltPages ?? BuildPages(paged);
+        if (doc.PagedView is not null && pages is not null)
+        {
+            foreach (var page in pages) page.Content = "";
+            RenderPagesPlain(paged, pages);
+        }
 
         // Not for a page the extractor prebuilt: that content is already rendered, and it carries
         // what the element stream does not — a sheet's name as its heading, say — so re-rendering
         // the page's elements would lose it.
         if (renderPagesInOutputFormat && pages is not null && formatted is not null
             && (doc.PrebuiltPages is null || doc.RenderPrebuiltPages))
-            RenderPagesFormatted(doc, pages, outputFormat, htmlOutput);
+            RenderPagesFormatted(paged, pages, outputFormat, htmlOutput);
         else if (doc.RenderPrebuiltPages && pages is not null && formatted is null)
             RenderPagesPlain(doc, pages);
 
