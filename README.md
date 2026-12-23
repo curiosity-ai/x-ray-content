@@ -96,6 +96,10 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
   addition: upstream Xberg does not extract Photoshop files
 - **Computer Graphics Metafiles** — CGM and WebCGM: the text of each picture, and its named layers and
   hotspots as a list, read through [`X-Ray.Cgm`](https://github.com/curiosity-ai/x-ray-others). Also an X-Ray addition
+- **Saved web pages** — MHTML (`.mht`, `.mhtml`) of Chrome, Edge, Internet Explorer and Word, and Safari's `.webarchive`: what
+  the same page as HTML gives, with full addresses and the pages of its frames. `WebArchive` also makes one safe HTML document of it for a preview
+- **Microsoft Project** — MPP and MPT (Project 98 to today), MPX and Project XML: the tasks in outline order with
+  dates, duration, progress, predecessors and resources as a table, the resources, and the notes. Also an X-Ray addition
 - **Archives** — ZIP, TAR, 7z, GZip, extracted recursively as child documents
 - **Source code** — resolved by extension or shebang
 
@@ -199,7 +203,7 @@ pass, and the derive and render stages — so a cancelled extraction returns wit
 of work, not at the end of the document. Cancellation always surfaces as
 `OperationCanceledException`; it is never turned into an error item or a warning. A few calls
 into other libraries cannot be interrupted once started (`System.Text.Json` parsing one large
-document, image decoding, `X-Ray.Psd`'s load, PDFium's page render), so the latency there is
+document, image decoding, `X-Ray.Psd`'s load, the drawing of a scanned page), so the latency there is
 that one call. The lower-level APIs have cancellable counterparts in `CancellableApi`
 (`IExtractor.Extract(..., token)`, `RenderMarkdown`, `DeriveExtractionResult`, ...).
 
@@ -232,8 +236,8 @@ folder, embedded) or point `OcrOptions.NanoOcrModelDirectory` at a model folder.
 `OcrEngineKind.PaddleOcrVL` selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/)
 instead (a 2 GB checkpoint at `OcrOptions.ModelDirectory`, minutes a page), and
 `NanoOcrWithPaddleOcrVL` has NanoOCR read every image and PaddleOCR-VL re-read the ones NanoOCR classifies as
-handwriting or photographed documents. Enabling OCR loads SkiaSharp, and PDFium to rasterise
-scanned pages; a caller that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
+handwriting or photographed documents. Enabling OCR loads SkiaSharp, which is
+native code; a caller that never sets `Ocr` does not load it. Nothing is downloaded on your behalf.
 
 ## Repository layout
 

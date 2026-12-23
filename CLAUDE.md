@@ -429,7 +429,7 @@ archive extracting a member, a PDF extracting an attachment) keeps the outer one
   instead of `XDocument.Parse`), `Cancel.Poll(stream)` for a parser that pulls from a stream.
 - **What cannot be interrupted:** one call into a library that has no token. `System.Text.Json`
   parsing a single large document, SkiaSharp decoding, `X-Ray.Psd`'s `Load`/`ExtractText` (until it
-  ships token overloads, `PsdExtractor` checks between layers and before each stage), PDFium's
+  ships token overloads, `PsdExtractor` checks between layers and before each stage), the
   rasterisation of a page. Latency there is that one call; say so rather than pretending.
 - **Lower-level public APIs** get their counterparts in `Core/CancellableApi` as extension or
   static methods (`IExtractor.Extract(bytes, mime, config, token)`, `RenderMarkdown`,
@@ -562,6 +562,53 @@ the element after the name is a metafile descriptor. The version is `XRayCgmVers
 
 ---
 
+## Addition: saved web pages (MHTML, Safari web archives)
+
+Upstream reads an `.mht` as the e-mail it is built like, and has nothing for a `.webarchive`, so there are no goldens.
+`Internal/Web/WebArchiveReader` reads either into one `WebArchive` (public, `Core/WebArchive.cs`): the parts, the page, its
+address and date. MHTML goes through the e-mail reader's `MimeParser`; `BinaryPlist` reads Safari's property list. Two things are made of it:
+
+- **An extraction** (`WebArchiveExtractor`): the page with its links and pictures at full addresses, through `HtmlExtractor`, so it reads
+  like the same page in an `.html` file. Every other HTML part (a frame, a sheet of a workbook) follows, in the archive's order. Pictures are in
+  `Images` with bytes only under `NeedsImageData()`. The address and date are `page_url` and `saved_at` in `Metadata.Additional`.
+- **A preview** (`WebArchive.ToHtml`, `PageWriter`): one document that fetches and runs nothing. The page is taken apart by
+  `HtmlTokens` and written anew from what was recognised, never edited in place, so a browser cannot read it differently; `CssCleaner` does the same
+  for sheets. An element, attribute or address is dropped unless there is a rule that keeps it harmless. The policy in the head repeats the same
+  prohibitions, and the rewriting must hold without it.
+
+**Telling a page from a letter** (`IsMhtml`): `Snapshot-Content-Location` (Chrome, Edge), a sender `Saved by …` (Chrome, Internet
+Explorer, Firefox add-ons), or `multipart/related` with no sender and no way it went (Word, Excel, Outlook). A file named `.eml` stays an e-mail; one
+named `.mht` that has a sender and recipients is read as one.
+
+**Checking the preview:** `test_documents/web_archive` has the page and how it was saved. After a change to `PageWriter` or `CssCleaner`, open previews
+in Chrome with the policy line removed and a listener on the addresses in it; the attacks in `WebArchiveTests` are the ones that reached it in a page as it is.
+
+---
+
+## Addition: Microsoft Project (MPP, MPT, MPX, Project XML)
+
+Upstream has no extractor for it, so there are no goldens. `Internal/Project` reads each format into one `ProjectPlan`;
+the MPP and MPX readers derive from OfficeIMO.Project (MIT, vendored: that folder's `README.md` has the commit, the files
+and the changes), Project XML (MSPDI) is read by our own. `Extractors/ProjectExtractor.cs` writes it: title, facts,
+one task table in outline order (`· ` per level, ` (milestone)`), task notes, resource table, resource notes. Rules worth keeping:
+
+- **Read, never refuse, never calculate.** The library as published refused 43% of MPXJ's test files because it could not
+  save them again unchanged. Here an unknown part is skipped, a value outside its stream is counted and warned about, and a
+  date the file does not state stays empty.
+- **A manually scheduled task has its dates in fields of its own** (0x503, 0x504, 0x508); the usual ones hold what automatic
+  scheduling would give.
+- **A row without name and dates is a blank row**, not a task; the project's own row (level 0) is left out of the table.
+- **A password for opening is `DocumentPasswordRequiredException`** (`password_required`, 1010); one for saving is ignored.
+- Dates are the plan's local time, `yyyy-MM-dd HH:mm`, in no time zone.
+- **Detection:** the names of the streams in a compound file (`MppReader.Version`), `MPX` and its delimiter, and a root element
+  `Project` in the namespace `http://schemas.microsoft.com/project`; an MSBuild project is not one.
+
+**Checking it:** [MPXJ](https://www.mpxj.org) is the independent reader. It is LGPL: run it as a program outside the repository
+and compare the output, and take neither code nor tables from it. Over 635 plans of its test set and Tika's (MPP8, 9, 12, 14, MPX),
+8,528 of 8,529 tasks agree in name, level, start, finish, duration, predecessors and milestone.
+
+---
+
 ## Deviation: formatted Excel cells
 
 Small, and unlike OCR it changes a default rather than adding an opt-in pass, so it is worth
@@ -661,13 +708,12 @@ deviation rather than a port:
    implementations.** Do not write one. The tests guard the *flow* — gating, placement,
    budgets, failure handling — not the recognition.
 2. **It breaks the "pure managed" convention.** `NanoOCR` and `PaddleOCR` bring SkiaSharp for
-   image decoding, and `PaddleOCR.Pdf` brings PDFium (via `PDFtoImage`) for page rasterisation
-   (`NanoOCR` references PDFium too, for its own PDF reading, which this pass does not use).
-   Both are native. This is exactly what the Conventions section forbids, and the reason
-   the feature is **off by default**: a consumer that never sets `Ocr` never loads either.
-   PDFium is not optional-in-principle — the port's PDF reader extracts text and geometry
-   but does not rasterise, and a scanned page's text exists *only* as pixels, so `ScanOnly`
-   could not work at all without a rasteriser.
+   image decoding, which is native (`NanoOCR` 26.12.9638 references PDFium too, for its own PDF
+   reading, which this pass does not use). This is exactly what the Conventions section forbids, and
+   the reason the feature is **off by default**: a consumer that never sets `Ocr` never loads it.
+   Pages are rasterised by `PaddleOCR.Pdf`, with X-Ray.Pdf and no native code: the port's PDF reader
+   extracts text and geometry but does not rasterise, and a scanned page's text exists *only* as
+   pixels, so `ScanOnly` could not work at all without a rasteriser.
 3. **Upstream's config shape is not mirrored.** `OcrOptions` is designed for this pass, not
    ported from `vendor/xberg/crates/xberg/src/core/config/`. Do not try to reconcile the two.
 

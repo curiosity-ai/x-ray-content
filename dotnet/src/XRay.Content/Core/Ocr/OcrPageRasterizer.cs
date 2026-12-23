@@ -8,8 +8,7 @@ namespace XRay.Content.Core.Ocr;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is the one part of OCR that needs a second native dependency: PDFium, through
-/// <c>PaddleOCR.Pdf</c>. The port's own PDF reader extracts text and geometry but does not
+/// The pages are drawn by <c>PaddleOCR.Pdf</c>, which uses X-Ray.Pdf. The port's own PDF reader extracts text and geometry but does not
 /// rasterise, and a scanned page's text exists only as pixels — so without a rasteriser
 /// <see cref="OcrMode.ScanOnly"/> could not work at all. See "Deviation: optional OCR" in
 /// <c>CLAUDE.md</c> for why that trade-off was taken.
@@ -34,9 +33,8 @@ internal static class OcrPageRasterizer
     /// the highest page asked for and pages in between are rendered and discarded. For a wholly
     /// scanned document — the case this mode exists for — every page is wanted and nothing is
     /// wasted; for a mostly-native document with one scanned page near the end, the pages before
-    /// it are rendered for nothing. Rendering a chosen page directly would mean depending on
-    /// PDFium's wrapper package as well, which is a larger dependency change than the saving is
-    /// worth.
+    /// it are rendered for nothing. Rendering a chosen page directly would mean using
+    /// X-Ray.Pdf here instead of through <c>PaddleOCR.Pdf</c>.
     /// </remarks>
     public static List<(uint Page, byte[] Png)> Render(byte[] pdf, uint[] pages, int dpi)
     {

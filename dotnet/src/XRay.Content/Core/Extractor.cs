@@ -127,7 +127,7 @@ public sealed class Extractor
             var (errorType, code) = ex switch
             {
                 PdfPasswordRequiredException { PasswordWasSupplied: true } => ("invalid_password", 1011u),
-                PdfPasswordRequiredException => ("password_required", 1010u),
+                PdfPasswordRequiredException or DocumentPasswordRequiredException => ("password_required", 1010u),
                 SecurityException => ("security", 1006u),
                 ValidationException => ("validation", 1002u),
                 IOException => ("io", 1001u),
