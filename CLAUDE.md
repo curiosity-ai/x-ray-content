@@ -562,6 +562,29 @@ the element after the name is a metafile descriptor. The version is `XRayCgmVers
 
 ---
 
+## Addition: saved web pages (MHTML, Safari web archives)
+
+Upstream reads an `.mht` as the e-mail it is built like, and has nothing for a `.webarchive`, so there are no goldens.
+`Internal/Web/WebArchiveReader` reads either into one `WebArchive` (public, `Core/WebArchive.cs`): the parts, the page, its
+address and date. MHTML goes through the e-mail reader's `MimeParser`; `BinaryPlist` reads Safari's property list. Two things are made of it:
+
+- **An extraction** (`WebArchiveExtractor`): the page with its links and pictures at full addresses, through `HtmlExtractor`, so it reads
+  like the same page in an `.html` file. Every other HTML part (a frame, a sheet of a workbook) follows, in the archive's order. Pictures are in
+  `Images` with bytes only under `NeedsImageData()`. The address and date are `page_url` and `saved_at` in `Metadata.Additional`.
+- **A preview** (`WebArchive.ToHtml`, `PageWriter`): one document that fetches and runs nothing. The page is taken apart by
+  `HtmlTokens` and written anew from what was recognised, never edited in place, so a browser cannot read it differently; `CssCleaner` does the same
+  for sheets. An element, attribute or address is dropped unless there is a rule that keeps it harmless. The policy in the head repeats the same
+  prohibitions, and the rewriting must hold without it.
+
+**Telling a page from a letter** (`IsMhtml`): `Snapshot-Content-Location` (Chrome, Edge), a sender `Saved by …` (Chrome, Internet
+Explorer, Firefox add-ons), or `multipart/related` with no sender and no way it went (Word, Excel, Outlook). A file named `.eml` stays an e-mail; one
+named `.mht` that has a sender and recipients is read as one.
+
+**Checking the preview:** `test_documents/web_archive` has the page and how it was saved. After a change to `PageWriter` or `CssCleaner`, open previews
+in Chrome with the policy line removed and a listener on the addresses in it; the attacks in `WebArchiveTests` are the ones that reached it in a page as it is.
+
+---
+
 ## Addition: Microsoft Project (MPP, MPT, MPX, Project XML)
 
 Upstream has no extractor for it, so there are no goldens. `Internal/Project` reads each format into one `ProjectPlan`;

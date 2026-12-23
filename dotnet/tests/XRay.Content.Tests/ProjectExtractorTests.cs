@@ -89,6 +89,9 @@ public sealed class ProjectExtractorTests
 
     private static readonly string Corpus = Path.Combine(CorpusRoot(), "project");
 
+    /// <summary>A folder of the corpus, or null when it is not there.</summary>
+    internal static string? CorpusFolder(string name) => Path.Combine(CorpusRoot(), name) is var folder && Directory.Exists(folder) ? folder : null;
+
     private static string CorpusRoot()
     {
         if (Environment.GetEnvironmentVariable("XRAY_TEST_DOCUMENTS") is { Length: > 0 } configured) return configured;

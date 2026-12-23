@@ -230,7 +230,7 @@ internal static class MimeParser
     /// <summary>How deeply multiparts may nest; what is deeper is read as one undivided part.</summary>
     private const int MaxPartDepth = 64;
 
-    private static MimePart ParsePart(string latin1, bool unterminated, int depth)
+    internal static MimePart ParsePart(string latin1, bool unterminated, int depth)
     {
         Cancel.ThrowIfRequested();
         var part = new MimePart();
@@ -480,7 +480,7 @@ internal static class MimeParser
         return list;
     }
 
-    private static string? DecodeHeaderOpt(string? value) =>
+    internal static string? DecodeHeaderOpt(string? value) =>
         value is null ? null : HeaderDecoder.DecodeEncodedWords(value);
 
     // -----------------------------------------------------------------------

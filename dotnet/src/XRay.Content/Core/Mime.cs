@@ -166,6 +166,10 @@ public static class Mime
         if (MimeSniffers.IsDxf(content)) return DxfMimeType;
         if (MimeSniffers.StepFamily(content) is { } step) return step;
 
+        // Saved web pages, an X-Ray addition.
+        if (Internal.Web.WebArchiveReader.IsSafari(content)) return Extractors.WebArchiveExtractor.SafariMimeType;
+        if (Internal.Web.WebArchiveReader.IsMhtml(content)) return Extractors.WebArchiveExtractor.MhtmlMimeType;
+
         // UTF-8 text heuristics
         string? text = TryDecodeUtf8(content);
         if (text is not null)
@@ -247,6 +251,8 @@ public static class Mime
         if (fromMagic is null || fromMagic == extensionMime) return extensionMime;
 
         if (fromMagic == "text/plain") return extensionMime;
+        // A saved page is written as a message, and one named as a message is read as it.
+        if (extensionMime == "message/rfc822" && fromMagic == Extractors.WebArchiveExtractor.MhtmlMimeType) return extensionMime;
         // A more specific vocabulary only outranks the generic syntax it is written in when this
         // port can actually extract it: `.atom` and `.gltf` are XML and JSON vocabularies nothing
         // here handles, so a file with one of those extensions is better served as the XML or
@@ -322,6 +328,8 @@ public static class Mime
             "application/vnd.apple.numbers" => "application/x-iwork-numbers-sffnumbers",
             "application/vnd.apple.keynote" => "application/x-iwork-keynote-sffkey",
             "application/x-project" or "application/x-msproject" or "application/msproject" or "application/mpp" => ProjectMimeType,
+            "multipart/related" or "application/x-mht" or "application/x-mhtml" or "application/mhtml" or "message/x-mhtml" or "text/x-mhtml"
+                => Extractors.WebArchiveExtractor.MhtmlMimeType,
             _ => known,
         };
     }
@@ -813,6 +821,7 @@ public static class Mime
         "application/x-sh", "text/x-sh", "text/x-shellscript", "text/x-python", "text/x-r-source", "text/x-julia",
         "text/vnd.graphviz", "text/x-plantuml",
         "application/x-project", "application/x-msproject", "application/msproject", "application/mpp",
+        "multipart/related", "application/x-mht", "application/x-mhtml", "application/mhtml", "message/x-mhtml", "text/x-mhtml",
     };
 
     private static Dictionary<string, string> BuildExtTable()
@@ -887,6 +896,9 @@ public static class Mime
         Add("image/vnd.adobe.photoshop", "psd", "psb");
         // Not in upstream's table; added for CgmExtractor, an X-Ray addition.
         Add("image/cgm", "cgm");
+        // Not in upstream's table; added for WebArchiveExtractor, an X-Ray addition.
+        Add(Extractors.WebArchiveExtractor.MhtmlMimeType, "mht", "mhtml");
+        Add(Extractors.WebArchiveExtractor.SafariMimeType, "webarchive");
         // Not in upstream's table; added for ProjectExtractor, an X-Ray addition.
         Add(ProjectMimeType, "mpp", "mpt", "mpx");
         Add("text/csv", "csv");

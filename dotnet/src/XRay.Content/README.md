@@ -80,7 +80,7 @@ Word, Excel, PowerPoint (modern and legacy binary), OpenDocument, RTF, WordPerfe
 HTML/XML, Markdown/Djot/AsciiDoc/reStructuredText/Org/Typst/LaTeX, EPUB and FictionBook,
 email (EML, MSG, PST), iWork, HWP/HWPX, images (metadata and EXIF), Photoshop PSD/PSB (layer tree
 and type-layer text), Computer Graphics Metafiles (text, layers and hotspots),
-Microsoft Project (MPP, MPT, MPX and Project XML), CSV/TSV/DBF, JSON/YAML/TOML,
+Microsoft Project (MPP, MPT, MPX and Project XML), saved web pages (MHTML and Safari web archives), CSV/TSV/DBF, JSON/YAML/TOML,
 BibTeX and citation formats, Jupyter notebooks, source code, and ZIP/TAR/7z/GZip archives
 (extracted recursively as child documents).
 
@@ -167,6 +167,23 @@ var config = new ExtractionConfig
 - **Document facts.** The outline (`PdfMetadata.Outline`, and its destinations as `Uris`), page
   labels, the catalog language, custom Info entries and further XMP properties (rights, PDF/A
   conformance) sit beside the title, author, dates and producer.
+
+## Saved web pages
+
+A web page saved as `.mht`, `.mhtml` or Safari's `.webarchive` is extracted like any other file. To show one, `WebArchive` makes a
+single HTML document of it:
+
+```csharp
+using XRay.Content.Core;
+
+using var file = File.OpenRead("page.mhtml");
+WebArchive page = WebArchive.Open(file);
+string html = page.ToHtml(new WebArchiveHtmlOptions { MaxLength = 10_000_000 }, cancellationToken);
+```
+
+Style sheets, pictures, fonts and frames are inside it. Scripts, event handlers and every address a browser would fetch are gone, and
+a content security policy in the document forbids them too. Links stay and open in a new window. What did not fit into `MaxLength`
+(32 million characters by default) is left out and named in `page.Warnings`. Show it in an `iframe` with the `sandbox` attribute.
 
 ## Cancellation
 

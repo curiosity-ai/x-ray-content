@@ -96,6 +96,8 @@ Set `IncludeDocumentStructure = true` to also get the `Document` heading tree, a
   addition: upstream Xberg does not extract Photoshop files
 - **Computer Graphics Metafiles** — CGM and WebCGM: the text of each picture, and its named layers and
   hotspots as a list, read through [`X-Ray.Cgm`](https://github.com/curiosity-ai/x-ray-others). Also an X-Ray addition
+- **Saved web pages** — MHTML (`.mht`, `.mhtml`) of Chrome, Edge, Internet Explorer and Word, and Safari's `.webarchive`: what
+  the same page as HTML gives, with full addresses and the pages of its frames. `WebArchive` also makes one safe HTML document of it for a preview
 - **Microsoft Project** — MPP and MPT (Project 98 to today), MPX and Project XML: the tasks in outline order with
   dates, duration, progress, predecessors and resources as a table, the resources, and the notes. Also an X-Ray addition
 - **Archives** — ZIP, TAR, 7z, GZip, extracted recursively as child documents
