@@ -201,7 +201,7 @@ pass, and the derive and render stages — so a cancelled extraction returns wit
 of work, not at the end of the document. Cancellation always surfaces as
 `OperationCanceledException`; it is never turned into an error item or a warning. A few calls
 into other libraries cannot be interrupted once started (`System.Text.Json` parsing one large
-document, image decoding, `X-Ray.Psd`'s load, PDFium's page render), so the latency there is
+document, image decoding, `X-Ray.Psd`'s load, the drawing of a scanned page), so the latency there is
 that one call. The lower-level APIs have cancellable counterparts in `CancellableApi`
 (`IExtractor.Extract(..., token)`, `RenderMarkdown`, `DeriveExtractionResult`, ...).
 
@@ -227,8 +227,8 @@ The recognizer is [NanoOCR](https://github.com/curiosity-ai/nano-ocr) unless
 `NanoOCR.Models` (embedded, 53 MB) or set `OcrOptions.NanoOcrModelDirectory`. `OcrEngineKind.PaddleOcrVL`
 selects [PaddleOCR-VL](https://github.com/curiosity-ai/PaddleOCR/) (a checkpoint at
 `OcrOptions.ModelDirectory`), and `NanoOcrWithPaddleOcrVL` sends the images NanoOCR classifies as
-handwriting or photographed documents to PaddleOCR-VL. Turning OCR on loads SkiaSharp and PDFium; a caller
-that never sets `Ocr` loads neither. Nothing is downloaded on your behalf.
+handwriting or photographed documents to PaddleOCR-VL. Turning OCR on loads SkiaSharp, which is native
+code; a caller that never sets `Ocr` does not load it. Nothing is downloaded on your behalf.
 
 ## Links
 

@@ -429,7 +429,7 @@ archive extracting a member, a PDF extracting an attachment) keeps the outer one
   instead of `XDocument.Parse`), `Cancel.Poll(stream)` for a parser that pulls from a stream.
 - **What cannot be interrupted:** one call into a library that has no token. `System.Text.Json`
   parsing a single large document, SkiaSharp decoding, `X-Ray.Psd`'s `Load`/`ExtractText` (until it
-  ships token overloads, `PsdExtractor` checks between layers and before each stage), PDFium's
+  ships token overloads, `PsdExtractor` checks between layers and before each stage), the
   rasterisation of a page. Latency there is that one call; say so rather than pretending.
 - **Lower-level public APIs** get their counterparts in `Core/CancellableApi` as extension or
   static methods (`IExtractor.Extract(bytes, mime, config, token)`, `RenderMarkdown`,
@@ -708,13 +708,12 @@ deviation rather than a port:
    implementations.** Do not write one. The tests guard the *flow* — gating, placement,
    budgets, failure handling — not the recognition.
 2. **It breaks the "pure managed" convention.** `NanoOCR` and `PaddleOCR` bring SkiaSharp for
-   image decoding, and `PaddleOCR.Pdf` brings PDFium (via `PDFtoImage`) for page rasterisation
-   (`NanoOCR` references PDFium too, for its own PDF reading, which this pass does not use).
-   Both are native. This is exactly what the Conventions section forbids, and the reason
-   the feature is **off by default**: a consumer that never sets `Ocr` never loads either.
-   PDFium is not optional-in-principle — the port's PDF reader extracts text and geometry
-   but does not rasterise, and a scanned page's text exists *only* as pixels, so `ScanOnly`
-   could not work at all without a rasteriser.
+   image decoding, which is native (`NanoOCR` 26.12.9638 references PDFium too, for its own PDF
+   reading, which this pass does not use). This is exactly what the Conventions section forbids, and
+   the reason the feature is **off by default**: a consumer that never sets `Ocr` never loads it.
+   Pages are rasterised by `PaddleOCR.Pdf`, with X-Ray.Pdf and no native code: the port's PDF reader
+   extracts text and geometry but does not rasterise, and a scanned page's text exists *only* as
+   pixels, so `ScanOnly` could not work at all without a rasteriser.
 3. **Upstream's config shape is not mirrored.** `OcrOptions` is designed for this pass, not
    ported from `vendor/xberg/crates/xberg/src/core/config/`. Do not try to reconcile the two.
 
