@@ -29,7 +29,7 @@ crates ships a `NOTICE` file, so §4(d) does not apply.
 - Copyright: (c) 2022 Evotec
 - Source: <https://github.com/EvotecIT/OfficeIMO>, commit `003227ce422dcc782885ea15f8569a3ec8399dc4`
 - Licence: [`Internal/Project/LICENSE`](src/XRay.Content/Internal/Project/LICENSE), in the package as
-  `third_party/OfficeIMO-LICENSE.txt`
+  `third_party/OfficeIMO/LICENSE`
 - Derived files: `MppValue.cs`, `MppTable.cs`, `MppTable.Legacy8.cs`, `MppReader.cs` and `MpxReader.cs` in
   `src/XRay.Content/Internal/Project/`; the `README.md` there lists the files they come from
 - Modifications: the reading side only, into a smaller model, and reading on where the original refuses a file it could not
