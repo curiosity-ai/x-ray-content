@@ -47,6 +47,10 @@
          paths nor raw HTML, so it links the logo by absolute raw.githubusercontent.com URL
          (an allow-listed domain) instead. -->
     <None Include="logo.png" Pack="true" PackagePath="/" />
+    <!-- The licences of the code this assembly contains have to travel with it. -->
+    <None Include="../../THIRD_PARTY_NOTICES.md" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="../../third_party/LICENSE-Apache-2.0.txt" Pack="true" PackagePath="/third_party/" Visible="false" />
+    <None Include="Internal/Project/LICENSE" Pack="true" PackagePath="/third_party/OfficeIMO-LICENSE.txt" />
   </ItemGroup>
 
   <ItemGroup>

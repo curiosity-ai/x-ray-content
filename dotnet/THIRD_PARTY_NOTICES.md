@@ -24,6 +24,17 @@ crates ships a `NOTICE` file, so §4(d) does not apply.
 `Internal/Html/` derives from the MIT-licensed `html-to-markdown-rs` 4.1.1
 (<https://github.com/xberg-io/html-to-markdown>, Na'aman Hirschfeld, Tobias Perlstein and contributors).
 
+## OfficeIMO.Project — MIT
+
+- Copyright: (c) 2022 Evotec
+- Source: <https://github.com/EvotecIT/OfficeIMO>, commit `003227ce422dcc782885ea15f8569a3ec8399dc4`
+- Licence: [`Internal/Project/LICENSE`](src/XRay.Content/Internal/Project/LICENSE), in the package as
+  `third_party/OfficeIMO-LICENSE.txt`
+- Derived files: `MppValue.cs`, `MppTable.cs`, `MppTable.Legacy8.cs`, `MppReader.cs` and `MpxReader.cs` in
+  `src/XRay.Content/Internal/Project/`; the `README.md` there lists the files they come from
+- Modifications: the reading side only, into a smaller model, and reading on where the original refuses a file it could not
+  write back unchanged
+
 ## typst-syntax 0.15.1 — Apache-2.0
 
 - Copyright: The Typst Project Developers

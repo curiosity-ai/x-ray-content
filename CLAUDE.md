@@ -562,6 +562,30 @@ the element after the name is a metafile descriptor. The version is `XRayCgmVers
 
 ---
 
+## Addition: Microsoft Project (MPP, MPT, MPX, Project XML)
+
+Upstream has no extractor for it, so there are no goldens. `Internal/Project` reads each format into one `ProjectPlan`;
+the MPP and MPX readers derive from OfficeIMO.Project (MIT, vendored: that folder's `README.md` has the commit, the files
+and the changes), Project XML (MSPDI) is read by our own. `Extractors/ProjectExtractor.cs` writes it: title, facts,
+one task table in outline order (`· ` per level, ` (milestone)`), task notes, resource table, resource notes. Rules worth keeping:
+
+- **Read, never refuse, never calculate.** The library as published refused 43% of MPXJ's test files because it could not
+  save them again unchanged. Here an unknown part is skipped, a value outside its stream is counted and warned about, and a
+  date the file does not state stays empty.
+- **A manually scheduled task has its dates in fields of its own** (0x503, 0x504, 0x508); the usual ones hold what automatic
+  scheduling would give.
+- **A row without name and dates is a blank row**, not a task; the project's own row (level 0) is left out of the table.
+- **A password for opening is `DocumentPasswordRequiredException`** (`password_required`, 1010); one for saving is ignored.
+- Dates are the plan's local time, `yyyy-MM-dd HH:mm`, in no time zone.
+- **Detection:** the names of the streams in a compound file (`MppReader.Version`), `MPX` and its delimiter, and a root element
+  `Project` in the namespace `http://schemas.microsoft.com/project`; an MSBuild project is not one.
+
+**Checking it:** [MPXJ](https://www.mpxj.org) is the independent reader. It is LGPL: run it as a program outside the repository
+and compare the output, and take neither code nor tables from it. Over 635 plans of its test set and Tika's (MPP8, 9, 12, 14, MPX),
+8,528 of 8,529 tasks agree in name, level, start, finish, duration, predecessors and milestone.
+
+---
+
 ## Deviation: formatted Excel cells
 
 Small, and unlike OCR it changes a default rather than adding an opt-in pass, so it is worth
