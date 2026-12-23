@@ -10,7 +10,7 @@
     <PackageId>X-Ray.Content</PackageId>
     <Version>0.1.0-alpha</Version>
     <Authors>Curiosity GmbH</Authors>
-    <Description>The content-extraction package of the X-Ray family of .NET libraries: a pure-managed engine, ported natively to C# from the Rust `xberg` engine. The API lives under the `XRay.Content` namespace. Extracts text, metadata, tables and structured content from Office documents, PDF, HTML, email, archives and more. Extraction itself is pure managed; the optional OCR pass is off by default and brings native dependencies (SkiaSharp, PDFium) when enabled.</Description>
+    <Description>The content-extraction package of the X-Ray family of .NET libraries: a pure-managed engine, ported natively to C# from the Rust `xberg` engine. The API lives under the `XRay.Content` namespace. Extracts text, metadata, tables and structured content from Office documents, PDF, HTML, email, archives and more. Extraction itself is pure managed; the optional OCR pass is off by default and brings a native dependency (SkiaSharp) when enabled.</Description>
     <!-- Not plain MIT: three ported Rust crates are Apache-2.0 only. See
          THIRD_PARTY_NOTICES.md for which files and why. -->
     <PackageLicenseExpression>MIT AND Apache-2.0</PackageLicenseExpression>
@@ -32,12 +32,12 @@
            dotnet pack <x-ray-psd>/src/XRay.Psd -c Release -p:Version=0.1.0-local -o <feed>
            dotnet build dotnet/XRay.Content.sln -p:XRayPsdVersion=0.1.0-local -p:RestoreAdditionalProjectSources=<feed>
          Its core takes no dependencies, so this keeps extraction pure managed. -->
-    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.12.9844</XRayPsdVersion>
+    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.12.9850</XRayPsdVersion>
     <!-- The X-Ray.Cgm version CgmExtractor builds against, published from curiosity-ai/x-ray-others like
          X-Ray.Psd and overridden the same way (-p:XRayCgmVersion). -->
-    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9844</XRayCgmVersion>
+    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9850</XRayCgmVersion>
     <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
-    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9638</NanoOcrVersion>
+    <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9853</NanoOcrVersion>
   </PropertyGroup>
 
   <ItemGroup>
