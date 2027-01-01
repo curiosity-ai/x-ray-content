@@ -32,10 +32,10 @@
            dotnet pack <x-ray-psd>/src/XRay.Psd -c Release -p:Version=0.1.0-local -o <feed>
            dotnet build dotnet/XRay.Content.sln -p:XRayPsdVersion=0.1.0-local -p:RestoreAdditionalProjectSources=<feed>
          Its core takes no dependencies, so this keeps extraction pure managed. -->
-    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.12.9850</XRayPsdVersion>
+    <XRayPsdVersion Condition="'$(XRayPsdVersion)' == ''">26.12.9937</XRayPsdVersion>
     <!-- The X-Ray.Cgm version CgmExtractor builds against, published from curiosity-ai/x-ray-others like
          X-Ray.Psd and overridden the same way (-p:XRayCgmVersion). -->
-    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9850</XRayCgmVersion>
+    <XRayCgmVersion Condition="'$(XRayCgmVersion)' == ''">26.12.9937</XRayCgmVersion>
     <!-- The NanoOCR version the OCR pass builds against (published from curiosity-ai/nano-ocr). -->
     <NanoOcrVersion Condition="'$(NanoOcrVersion)' == ''">26.12.9853</NanoOcrVersion>
   </PropertyGroup>
