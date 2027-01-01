@@ -27,6 +27,9 @@ trigger:
     - dotnet/*
     - .devops/build-x-ray-nuget.yml
 
+# Every run ends by pushing to nuget.org, so a pull request must not start one.
+pr: none
+
 pool:
   vmImage: 'windows-latest'
 
